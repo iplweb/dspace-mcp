@@ -33,6 +33,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from . import i18n
 from .config import Settings
+from .crypto import derive_secret
 from .dspace import UI_TOKEN_COOKIE, DSpaceAuthError, DSpaceClient, DSpaceError, token_from_ui_cookie
 from .files import guess_mimetype, safe_filename
 from .grants import token_expiry
@@ -107,7 +108,8 @@ class ConsentPages:
             settings.login_max_failures_ip, settings.login_max_failures_email, settings.login_window,
             settings.login_lockout, settings.login_lockout_max,
         )
-        self._key = store.secret("csrf")
+        # The CSRF key: from MCP_SECRET_KEY if set (not stored anywhere), else random in the database.
+        self._key = derive_secret(settings.secret_key, "csrf") if settings.secret_key else store.secret("csrf")
         self._path = urlparse(settings.mcp_public_url).path or "/"
 
     def _lang_cookie(self, request: Request, lang: str) -> list[tuple[str, str, bool, str]]:

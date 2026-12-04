@@ -24,6 +24,11 @@ First release as a standalone project (previously part of a DSpace Docker stack)
 - Rate limiting of the fallback login form per client address and per e-mail
   (`MCP_LOGIN_*`).
 - `MCP_FORWARDED_ALLOW_IPS` to choose the trusted reverse proxies.
+- Per-address rate limits on the OAuth endpoints `/register`, `/authorize` and `/token`
+  (`MCP_RATE_REGISTER`, `MCP_RATE_AUTHORIZE`, `MCP_RATE_TOKEN`; HTTP 429 with `Retry-After`).
+- Cap on registered OAuth clients (`MCP_MAX_CLIENTS`, HTTP 503 when full) and periodic
+  removal of unused (`MCP_CLIENT_UNUSED_TTL`) and long-idle (`MCP_CLIENT_IDLE_DAYS`)
+  client registrations, plus grants revoked long ago.
 - Standalone Docker image `ghcr.io/iplweb/dspace-mcp` (amd64, arm64), example
   compose file, reverse proxy snippets for Caddy and nginx.
 
@@ -36,6 +41,8 @@ First release as a standalone project (previously part of a DSpace Docker stack)
 - License: BSD-3-Clause.
 
 ### Security
+- The CSRF key of the consent and login pages is derived from `MCP_SECRET_KEY` when it
+  is set (otherwise a random key in the database, as before).
 - One-time upload tokens are redacted from the access log.
 - The upload page refuses bodies without `Content-Length`.
 

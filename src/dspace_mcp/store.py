@@ -209,6 +209,34 @@ class Store:
         row = self._one("SELECT info FROM clients WHERE client_id = ?", (client_id,))
         return json.loads(row["info"]) if row else None
 
+    def count_clients(self) -> int:
+        return self._one("SELECT COUNT(*) AS n FROM clients")["n"]
+
+    def cleanup_clients(self, unused_ttl: int, idle_ttl: int) -> int:
+        """Delete registered clients that are of no use any more (registration is open to anyone):
+        never used for a grant within `unused_ttl` seconds, or without an active grant and
+        inactive for `idle_ttl` seconds. Also drops grants revoked longer than `idle_ttl` ago.
+        Returns the number of clients deleted."""
+        now = time.time()
+        with self._lock:
+            unused = self._db.execute(
+                "DELETE FROM clients WHERE created < ? AND NOT EXISTS ("
+                " SELECT 1 FROM grants g WHERE g.client_id = clients.client_id)",
+                (now - unused_ttl,),
+            ).rowcount
+            idle = self._db.execute(
+                "DELETE FROM clients WHERE created < ? AND NOT EXISTS ("
+                " SELECT 1 FROM grants g WHERE g.client_id = clients.client_id AND (g.revoked IS NULL"
+                " OR max(g.created, coalesce(g.last_used, 0), g.revoked) > ?))",
+                (now - idle_ttl, now - idle_ttl),
+            ).rowcount
+            self._db.execute(
+                "DELETE FROM grants WHERE revoked IS NOT NULL AND revoked < ? AND NOT EXISTS ("
+                " SELECT 1 FROM tokens t WHERE t.grant_id = grants.id)",
+                (now - idle_ttl,),
+            )
+        return unused + idle
+
     # --- Pending authorization requests --------------------------------------
 
     def create_pending(self, client_id: str, params: dict[str, Any]) -> str:

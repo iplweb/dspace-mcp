@@ -43,6 +43,7 @@ from .dspace import DSpaceAuthError, DSpaceClient, DSpaceError, DSpaceNotFound
 from .grants import GrantManager, GrantRevoked
 from .pages import ConsentPages, UploadPages
 from .provider import SCOPES, VALID_SCOPES, DSpaceAccessToken, DSpaceOAuthProvider, can_write
+from .ratelimit import RequestRateLimiter
 from .store import Store
 from .tools import DSpaceTools
 from .writes import Actor, ItemEdit, NewValue, WriteTools
@@ -109,6 +110,49 @@ def _relocate_oauth_routes(app: Starlette, prefix: str, auth: AuthSettings) -> N
     meta = next(r for r in routes if isinstance(r, Route) and r.path == AS_METADATA)
     for path in (AS_METADATA + prefix, prefix + AS_METADATA):
         routes.append(Route(path, endpoint=meta.app, methods=list(meta.methods or [])))
+
+
+class OAuthEndpointLimits:
+    """ASGI middleware: per-address rate limits on the OAuth endpoints (/register, /authorize,
+    /token) and a cap on the number of registered clients. The address is the one uvicorn
+    reports (X-Forwarded-For from a trusted proxy)."""
+
+    def __init__(self, app, prefix: str, store: Store, settings: Settings):
+        self.app = app
+        self.store = store
+        self.settings = settings
+        self.register_path = prefix + "/register"
+        self.limits = {
+            prefix + "/" + name: RequestRateLimiter(*getattr(settings, f"rate_{name}"))
+            for name in ("register", "authorize", "token")
+        }
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope["path"] not in self.limits:
+            return await self.app(scope, receive, send)
+        client = scope.get("client")
+        ip = client[0] if client else None
+        wait = self.limits[scope["path"]].hit(ip)
+        if wait:
+            logger.warning("Rate limit on %s for %s, retry in %d s", scope["path"], ip, wait)
+            response = JSONResponse(
+                {"error": "too_many_requests", "error_description": f"Too many requests; retry in {wait} s"},
+                status_code=429, headers={"Retry-After": str(wait)})
+            return await response(scope, receive, send)
+        if scope["path"] == self.register_path and scope["method"] == "POST" and not self._room_for_client():
+            logger.warning("Client registration refused: %d clients registered (MCP_MAX_CLIENTS)",
+                           self.settings.max_clients)
+            response = JSONResponse(
+                {"error": "temporarily_unavailable", "error_description": "Too many registered clients"},
+                status_code=503, headers={"Retry-After": "3600"})
+            return await response(scope, receive, send)
+        return await self.app(scope, receive, send)
+
+    def _room_for_client(self) -> bool:
+        if self.settings.max_clients <= 0 or self.store.count_clients() < self.settings.max_clients:
+            return True
+        self.store.cleanup_clients(self.settings.client_unused_ttl, self.settings.client_idle_ttl)
+        return self.store.count_clients() < self.settings.max_clients
 
 
 def create_app(settings: Settings) -> Starlette:
@@ -366,6 +410,7 @@ def create_app(settings: Settings) -> Starlette:
         max_request_body_size=settings.max_base64_bytes * 4 // 3 + 1024 * 1024,
     )
     _relocate_oauth_routes(app, prefix, auth)
+    app.add_middleware(OAuthEndpointLimits, prefix=prefix, store=store, settings=settings)
 
     inner_lifespan = app.router.lifespan_context
 

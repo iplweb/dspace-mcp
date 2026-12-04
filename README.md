@@ -167,6 +167,11 @@ Please read this before enabling write access for your users.
   90 days and end when the user logs out of DSpace.
 - **Login form.** Failed attempts are rate limited per client address and per e-mail
   with doubling lockouts (configurable). Locked-out attempts never reach DSpace.
+- **OAuth endpoints.** Dynamic client registration is open, as MCP clients expect.
+  `/register`, `/authorize` and `/token` are rate limited per client address (HTTP 429
+  with `Retry-After`), the number of registered clients is capped, and unused or
+  long-idle registrations are removed periodically. Hosted clients such as Claude.ai
+  call `/register` and `/token` from shared addresses, so keep those limits generous.
 - **File URLs** (`file_url`) are fetched only from public addresses: every resolved
   address is checked, the connection is pinned to the checked address, redirects are
   re-checked; size limits apply.
@@ -195,7 +200,7 @@ docker compose exec mcp dspace-mcp-history --item <uuid>          # JSON lines
 | `DSPACE_PUBLIC_URL` | **required** | Public URL of the DSpace UI (login link, links in results) |
 | `DSPACE_REST_URL` | **required** | DSpace REST API as reachable from the container, e.g. `http://dspace:8080/server` |
 | `MCP_PUBLIC_URL` | `${DSPACE_PUBLIC_URL}/mcp` | Public URL of the MCP endpoint; also the OAuth issuer. Must have a path |
-| `MCP_SECRET_KEY` | key file in `/data` | Encryption key for stored DSpace tokens (`openssl rand -base64 32`, ≥ 16 chars) |
+| `MCP_SECRET_KEY` | key file in `/data` | Encryption key for stored DSpace tokens, also the source of the CSRF key (`openssl rand -base64 32`, ≥ 16 chars) |
 | `MCP_SECRET_KEY_PREVIOUS` | – | Comma-separated old keys; values are re-encrypted with the current key at startup |
 | `MCP_FORWARDED_ALLOW_IPS` | `*` | Proxies whose `X-Forwarded-For`/`-Proto` are trusted (addresses or networks) |
 | `MCP_DEFAULT_LANGUAGE` | `en` | Page language (`en` or `pl`) when the browser prefers neither |
@@ -212,6 +217,12 @@ docker compose exec mcp dspace-mcp-history --item <uuid>          # JSON lines
 | `MCP_LOGIN_WINDOW` | `900` | Window for counting failures (s) |
 | `MCP_LOGIN_LOCKOUT` | `300` | First lockout (s); doubles with each further lockout |
 | `MCP_LOGIN_LOCKOUT_MAX` | `86400` | Longest lockout (s) |
+| `MCP_RATE_REGISTER` | `60/3600` | Client registrations per client address (`N/SECONDS`; `0` = off) |
+| `MCP_RATE_AUTHORIZE` | `60/600` | Authorization requests per client address |
+| `MCP_RATE_TOKEN` | `600/600` | Token requests (code exchange, refresh) per client address |
+| `MCP_MAX_CLIENTS` | `10000` | Cap on registered OAuth clients (`0` = no cap); over it, registration gets HTTP 503 |
+| `MCP_CLIENT_UNUSED_TTL` | `86400` | Registered clients never used for a login are removed after this (s) |
+| `MCP_CLIENT_IDLE_DAYS` | `30` | Clients without an active connection are removed after this many idle days |
 | `MCP_DB_PATH` | `/data/mcp.sqlite3` | SQLite database (uploads and the key file go next to it) |
 | `MCP_HOST` / `MCP_PORT` | `0.0.0.0` / `8000` | Listen address |
 | `MCP_FETCH_ALLOW_PRIVATE` | `false` | Allow `file_url` to private addresses. **Tests only** (disables the SSRF guard) |

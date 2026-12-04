@@ -106,3 +106,52 @@ class LoginRateLimiter:
         for key in [k for k, s in self._state.items()
                     if s.locked_until < horizon and (not s.failures or s.failures[-1] < horizon)]:
             del self._state[key]
+
+
+def parse_rate(value: str | None, default: tuple[int, int]) -> tuple[int, int]:
+    """"N/SECONDS" (e.g. "60/3600") -> (N, SECONDS); "0" or "off" disables (0, 1)."""
+    value = (value or "").strip().lower()
+    if not value:
+        return default
+    if value in ("0", "off", "false", "no"):
+        return 0, 1
+    count, sep, seconds = value.partition("/")
+    try:
+        n, s = int(count), int(seconds) if sep else 60
+    except ValueError:
+        raise ValueError(f"bad rate {value!r}: expected N/SECONDS, e.g. 60/3600") from None
+    if n < 0 or s <= 0:
+        raise ValueError(f"bad rate {value!r}: expected N/SECONDS, e.g. 60/3600")
+    return n, s
+
+
+class RequestRateLimiter:
+    """At most `limit` requests per key (client address) in a sliding window of `window` seconds."""
+
+    def __init__(self, limit: int, window: int, clock: Callable[[], float] = time.monotonic):
+        self.limit = limit
+        self.window = window
+        self.clock = clock
+        self._hits: dict[str, deque[float]] = {}
+        self._ops = 0
+
+    def hit(self, key: str | None) -> int:
+        """Count a request; 0 if allowed, else seconds until the next one is (not counted)."""
+        if self.limit <= 0 or not key:
+            return 0
+        now = self.clock()
+        hits = self._hits.setdefault(key, deque())
+        while hits and hits[0] <= now - self.window:
+            hits.popleft()
+        self._maybe_prune(now)
+        if len(hits) >= self.limit:
+            return max(1, math.ceil(hits[0] + self.window - now))
+        hits.append(now)
+        return 0
+
+    def _maybe_prune(self, now: float) -> None:
+        self._ops += 1
+        if self._ops % PRUNE_EVERY:
+            return
+        for key in [k for k, h in self._hits.items() if not h or h[-1] <= now - self.window]:
+            del self._hits[key]

@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
+from .ratelimit import parse_rate
+
 
 def _int(name: str, default: int) -> int:
     value = os.environ.get(name, "").strip()
@@ -65,6 +67,18 @@ class Settings:
     login_window: int = 900
     login_lockout: int = 300
     login_lockout_max: int = 86400
+    # Requests per client address to the OAuth endpoints: (count, window seconds); count 0 = off.
+    # /register and /token are called by the client's backend: for hosted clients (Claude.ai)
+    # many users share its addresses, so these limits are generous.
+    rate_register: tuple[int, int] = (60, 3600)
+    rate_authorize: tuple[int, int] = (60, 600)
+    rate_token: tuple[int, int] = (600, 600)
+    # Registered OAuth clients (dynamic registration is open to anyone): at most this many;
+    # clients never used for a grant are removed after client_unused_ttl seconds, clients
+    # without an active grant after client_idle_ttl seconds of inactivity.
+    max_clients: int = 10000
+    client_unused_ttl: int = 86400
+    client_idle_ttl: int = 30 * 86400
 
     @property
     def upload_dir(self) -> str:
@@ -92,6 +106,11 @@ class Settings:
         if not rest_url:
             raise SystemExit("DSPACE_REST_URL is not set (the DSpace REST API as reachable from this service, "
                              "e.g. http://backend:8080/server)")
+        try:
+            rates = {name: parse_rate(os.environ.get(f"MCP_RATE_{name.upper()}"), default)
+                     for name, default in (("register", (60, 3600)), ("authorize", (60, 600)), ("token", (600, 600)))}
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
         mcp_url = os.environ.get("MCP_PUBLIC_URL", "").strip().rstrip("/") or f"{public}/mcp"
         if not urlparse(mcp_url).path.strip("/"):
             raise SystemExit("MCP_PUBLIC_URL must have a path, e.g. https://host/mcp")
@@ -120,4 +139,10 @@ class Settings:
             login_window=_int("MCP_LOGIN_WINDOW", 900),
             login_lockout=_int("MCP_LOGIN_LOCKOUT", 300),
             login_lockout_max=_int("MCP_LOGIN_LOCKOUT_MAX", 86400),
+            rate_register=rates["register"],
+            rate_authorize=rates["authorize"],
+            rate_token=rates["token"],
+            max_clients=_int("MCP_MAX_CLIENTS", 10000),
+            client_unused_ttl=_int("MCP_CLIENT_UNUSED_TTL", 86400),
+            client_idle_ttl=_int("MCP_CLIENT_IDLE_DAYS", 30) * 86400,
         )

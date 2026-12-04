@@ -98,6 +98,9 @@ class GrantManager:
         expired = self.store.expire_unused_grants()
         if expired:
             logger.info("Revoked %d grant(s) without live tokens", expired)
+        removed = self.store.cleanup_clients(self.settings.client_unused_ttl, self.settings.client_idle_ttl)
+        if removed:
+            logger.info("Removed %d unused OAuth client registration(s)", removed)
 
     async def _renew_locked(self, grant_id: str) -> None:
         lock = self._locks.setdefault(grant_id, asyncio.Lock())

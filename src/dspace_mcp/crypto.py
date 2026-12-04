@@ -48,6 +48,14 @@ def derive_key(secret: str) -> bytes:
     return base64.urlsafe_b64encode(raw)
 
 
+def derive_secret(secret: str, purpose: str) -> bytes:
+    """A 32-byte key for another purpose (e.g. "csrf"), independent of the token key."""
+    if len(secret.strip()) < 16:
+        raise ValueError("MCP_SECRET_KEY is too short (use at least 16 characters, e.g. openssl rand -base64 32)")
+    info = f"dspace-mcp {purpose} v1".encode()
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(secret.strip().encode())
+
+
 def load_key_file(path: str | os.PathLike) -> str:
     """The secret in ``path``, generated (mode 0600) if the file does not exist."""
     p = Path(path)
