@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """Write tools: metadata edits and new submissions, both previewed first, and the
 history of writes. Every DSpace call carries the user's own token, so DSpace
 decides what the user may change.

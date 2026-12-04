@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """Metadata edits: apply a list of changes to an item's metadata, show the diff,
 and turn the result into a DSpace JSON Patch. Pure functions, no I/O.
 

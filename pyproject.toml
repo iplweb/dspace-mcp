@@ -1,7 +1,23 @@
 [project]
-name = "dspace-mcp"
+# The import package is dspace_mcp; the distribution name avoids the unrelated
+# "dspace-mcp" project on PyPI.
+name = "iplweb-dspace-mcp"
 version = "0.2.0"
-description = "MCP server for DSpace, acting on behalf of an OAuth-authenticated DSpace user"
+description = "Remote MCP server for DSpace 7+: AI assistants work in the repository as the logged-in DSpace user (OAuth 2.1)"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "IPLweb Michał Pasternak" }]
+keywords = ["dspace", "mcp", "model-context-protocol", "oauth", "repository", "institutional-repository"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+]
 requires-python = ">=3.13"
 dependencies = [
     "cryptography>=44",
@@ -15,9 +31,17 @@ dependencies = [
 dspace-mcp = "dspace_mcp.app:main"
 dspace-mcp-history = "dspace_mcp.export:main"
 
+[project.urls]
+Homepage = "https://github.com/iplweb/dspace-mcp"
+Issues = "https://github.com/iplweb/dspace-mcp/issues"
+Changelog = "https://github.com/iplweb/dspace-mcp/blob/main/CHANGELOG.md"
+
 [build-system]
 requires = ["uv_build>=0.13,<0.14"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "dspace_mcp"
 
 [dependency-groups]
 dev = [

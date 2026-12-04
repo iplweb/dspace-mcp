@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [0.2.0] – unreleased
+
+First release as a standalone project (previously part of a DSpace Docker stack).
+
+### Added
+- Write tools, always preview first: `preview_metadata_edit` → `apply_metadata_edit`
+  (up to 100 items, conflict detection), `list_submission_collections`,
+  `describe_submission_form`, `create_upload_link`, `prepare_submission` →
+  `submit_submission`. Files as base64, from a public URL (SSRF guard) or through a
+  one-time browser upload link. No deletion.
+- OAuth scopes `dspace.read` / `dspace.write`; the consent page offers *read only*
+  (default) or *read and write*.
+- Audit log of every write in SQLite, `get_history` tool, `dspace-mcp-history` export
+  (JSON lines / CSV); optional `dc.description.provenance` note on edits.
+- Consent, login and upload pages in English and Polish (`MCP_DEFAULT_LANGUAGE`).
+- DSpace tokens stored encrypted (`MCP_SECRET_KEY`, key rotation with
+  `MCP_SECRET_KEY_PREVIOUS`); plaintext rows from 0.1 are encrypted at startup.
+- Rate limiting of the fallback login form per client address and per e-mail
+  (`MCP_LOGIN_*`).
+- `MCP_FORWARDED_ALLOW_IPS` to choose the trusted reverse proxies.
+- Standalone Docker image `ghcr.io/iplweb/dspace-mcp` (amd64, arm64), example
+  compose file, reverse proxy snippets for Caddy and nginx.
+
+### Changed
+- `DSPACE_REST_URL` is required.
+- Pages default to English when the browser prefers neither English nor Polish
+  (was Polish).
+- Python distribution renamed to `iplweb-dspace-mcp` (the import package is still
+  `dspace_mcp`).
+- License: BSD-3-Clause.
+
+### Security
+- One-time upload tokens are redacted from the access log.
+- The upload page refuses bodies without `Content-Length`.
+
+## [0.1.0]
+
+- Read-only MCP server: `search`, `get_item`, `browse`, `get_full_text`, `whoami`.
+- OAuth 2.1 authorization server (metadata, dynamic client registration, PKCE,
+  refresh, revocation); login through the DSpace UI cookie or an e-mail/password
+  form; DSpace tokens renewed before expiry.

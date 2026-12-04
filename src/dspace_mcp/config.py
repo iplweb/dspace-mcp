@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """Settings, read from the environment."""
 
 import os
@@ -45,6 +47,8 @@ class Settings:
     confirm_ttl: int = 900
     # Add "Edited via MCP by ..." to dc.description.provenance on applied edits.
     provenance: bool = True
+    # Language of the browser pages when neither ?lang=, the cookie nor Accept-Language decide: en or pl.
+    default_language: str = "en"
     # Allow fetching file URLs on private/loopback addresses (tests only; SSRF otherwise).
     fetch_allow_private: bool = False
     # Key for the DSpace tokens stored in SQLite (crypto.py); unset: a key file in the data directory.
@@ -106,6 +110,7 @@ class Settings:
             upload_link_ttl=_int("MCP_UPLOAD_LINK_TTL", 1800),
             confirm_ttl=_int("MCP_CONFIRM_TTL", 900),
             provenance=_bool("MCP_PROVENANCE", True),
+            default_language=os.environ.get("MCP_DEFAULT_LANGUAGE", "en").strip().lower() or "en",
             fetch_allow_private=_bool("MCP_FETCH_ALLOW_PRIVATE", False),
             secret_key=os.environ.get("MCP_SECRET_KEY") or None,
             secret_key_previous=os.environ.get("MCP_SECRET_KEY_PREVIOUS") or None,

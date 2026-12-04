@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """Assembles the MCP server: OAuth endpoints, consent pages and DSpace tools.
 
 URL layout (public URL https://host/mcp; the app sees the full path, no prefix stripping):

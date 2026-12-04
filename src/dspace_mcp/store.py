@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """SQLite storage for OAuth clients, pending authorizations, grants and tokens,
 plus the state of write operations: confirmation tokens of previews, one-time
 upload links and the audit log of every write.

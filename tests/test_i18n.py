@@ -6,7 +6,7 @@ from dspace_mcp import i18n
 @pytest.mark.parametrize(
     "accept,explicit,cookie,expected",
     [
-        (None, None, None, "pl"),
+        (None, None, None, "pl"),  # the default given below
         ("en-US,en;q=0.9", None, None, "en"),
         ("de-DE,de;q=0.9", None, None, "pl"),
         ("de,en;q=0.5,pl;q=0.8", None, None, "pl"),
@@ -18,7 +18,13 @@ from dspace_mcp import i18n
     ],
 )
 def test_negotiate(accept, explicit, cookie, expected):
-    assert i18n.negotiate(accept, explicit, cookie) == expected
+    assert i18n.negotiate(accept, explicit, cookie, default="pl") == expected
+
+
+def test_negotiate_default():
+    assert i18n.negotiate(None) == "en"
+    assert i18n.negotiate("de", default="pl") == "pl"
+    assert i18n.negotiate("de", default="xx") == "en"
 
 
 def test_catalog_complete():

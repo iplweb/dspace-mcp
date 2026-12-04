@@ -133,3 +133,25 @@ async def test_fetch_url_resolved_names_checked(tmp_path, monkeypatch):
     monkeypatch.setattr(files, "resolve_public", fake_resolve)
     with pytest.raises(FileInputError, match="non-public"):
         await fetch_url("https://files.example.org/a.pdf", None, 1000, str(tmp_path))
+
+
+async def test_fetch_url_network_error_is_a_file_error(tmp_path):
+    def routes(request):
+        raise httpx.ConnectError("connection refused")
+
+    with pytest.raises(FileInputError, match="fetching the URL failed: ConnectError"):
+        await fetch_url(f"http://{PUBLIC_IP}/x.pdf", None, 1000, str(tmp_path), transport=handler_for(routes))
+
+
+async def test_fetch_url_broken_stream_leaves_no_file(tmp_path):
+    class Broken(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"%PDF"
+            raise httpx.ReadError("reset")
+
+    def routes(request):
+        return httpx.Response(200, stream=Broken())
+
+    with pytest.raises(FileInputError, match="ReadError"):
+        await fetch_url(f"http://{PUBLIC_IP}/x.pdf", None, 1000, str(tmp_path), transport=handler_for(routes))
+    assert os.listdir(tmp_path) == []

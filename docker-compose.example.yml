@@ -1,0 +1,48 @@
+# Example: run the DSpace MCP server next to an existing DSpace 7+ installation.
+#
+#   cp docker-compose.example.yml docker-compose.yml
+#   # edit the values marked CHANGE, then:
+#   docker compose up -d
+#
+# The reverse proxy in front of DSpace must route /mcp, /mcp/* and two
+# /.well-known paths to this container: see docs/reverse-proxy.md.
+
+services:
+  mcp:
+    image: ghcr.io/iplweb/dspace-mcp:0.2.0
+    restart: unless-stopped
+    environment:
+      # Public address of the DSpace UI, as users open it in the browser. CHANGE
+      DSPACE_PUBLIC_URL: https://repository.example.org
+      # DSpace REST API as reachable from this container. CHANGE
+      # - DSpace in the same Docker network: http://<backend service>:8080/server
+      # - DSpace on the host: e.g. http://host.docker.internal:8080/server (see extra_hosts below)
+      # - or simply the public REST URL: https://repository.example.org/server
+      DSPACE_REST_URL: http://dspace:8080/server
+      # Public URL of the MCP endpoint; also the OAuth issuer. Default: ${DSPACE_PUBLIC_URL}/mcp
+      MCP_PUBLIC_URL: https://repository.example.org/mcp
+      # Encrypts the DSpace tokens stored in the database. Generate with: openssl rand -base64 32
+      # Keep it out of backups of the data volume. If unset, a key file is created in /data. CHANGE
+      MCP_SECRET_KEY: ${MCP_SECRET_KEY:?set MCP_SECRET_KEY in .env}
+      # Address(es) of the reverse proxy whose X-Forwarded-For is trusted (login rate limiting).
+      # "*" is fine as long as port 8000 is reachable only from the proxy.
+      MCP_FORWARDED_ALLOW_IPS: "*"
+      # Language of the login/consent pages when the browser does not prefer pl or en.
+      MCP_DEFAULT_LANGUAGE: en
+      TZ: Europe/London
+    volumes:
+      - mcp_data:/data
+    # Publish the port only to the host (for a proxy running on the host) ...
+    ports:
+      - "127.0.0.1:8000:8000"
+    # ... or, if the proxy runs in Docker, drop "ports" and join its network:
+    # networks: [dspacenet]
+    # extra_hosts: ["host.docker.internal:host-gateway"]
+
+volumes:
+  mcp_data:
+
+# networks:
+#   dspacenet:
+#     external: true
+#     name: <the network of your DSpace / proxy containers>

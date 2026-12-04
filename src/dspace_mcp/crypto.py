@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """Encryption of the DSpace tokens kept in SQLite.
 
 Each grant holds a live DSpace JWT of its user, so a copy of the database would be

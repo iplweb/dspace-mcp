@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """End-to-end check against a running server: OAuth flow + tool calls.
 
 The SDK's OAuth client does discovery, dynamic registration and PKCE; this script

@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+# Local data when running outside Docker
+data/
+*.sqlite3
+*.sqlite3-*
+secret.key
+.env

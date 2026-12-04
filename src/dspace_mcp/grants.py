@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """Keeps the DSpace token of each grant alive.
 
 DSpace 10.1 JWTs expire after jwt.login.token.expiration (30 min by default) and

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """Files for new submissions: base64 from a tool argument, a URL, or the one-time
 upload page. Everything ends up as a temporary file on disk.
 
@@ -148,6 +150,21 @@ async def fetch_url(
     allow_private: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> FileBlob:
+    try:
+        return await _fetch_url(url, name, max_bytes, directory, allow_private, transport)
+    except httpx.HTTPError as exc:
+        # Not DSpace's fault: report it as a problem with the given URL.
+        raise FileInputError(f"fetching the URL failed: {exc.__class__.__name__}: {exc}") from None
+
+
+async def _fetch_url(
+    url: str,
+    name: str | None,
+    max_bytes: int,
+    directory: str,
+    allow_private: bool = False,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> FileBlob:
     async with httpx.AsyncClient(timeout=60, follow_redirects=False, transport=transport) as http:
         for _ in range(MAX_REDIRECTS + 1):
             scheme, host, port = check_url(url)
@@ -171,14 +188,16 @@ async def fetch_url(
                     raise FileInputError(f"file too large ({length} bytes, limit {max_bytes})")
                 fd, path = _temp_file(directory)
                 size = 0
-                with os.fdopen(fd, "wb") as f:
-                    async for chunk in resp.aiter_bytes():
-                        size += len(chunk)
-                        if size > max_bytes:
-                            f.close()
-                            os.unlink(path)
-                            raise FileInputError(f"file too large (over {max_bytes} bytes)")
-                        f.write(chunk)
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        async for chunk in resp.aiter_bytes():
+                            size += len(chunk)
+                            if size > max_bytes:
+                                raise FileInputError(f"file too large (over {max_bytes} bytes)")
+                            f.write(chunk)
+                except BaseException:
+                    os.unlink(path)  # no partial files left behind; the error propagates
+                    raise
                 if size == 0:
                     os.unlink(path)
                     raise FileInputError("the URL returned an empty file")

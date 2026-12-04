@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """Thin async client for the DSpace REST API, always called with a user's token."""
 
 import base64

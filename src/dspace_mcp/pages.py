@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """The consent and login pages of the authorization step.
 
 /authorize (SDK) -> provider.authorize() -> GET {mcp}/consent?req=...
@@ -75,9 +77,9 @@ def page(title: str, body: str, status: int = 200, cookies: list[tuple[str, str,
     return resp
 
 
-def page_language(request: Request, form: Any = None) -> str:
+def page_language(request: Request, form: Any = None, default: str = i18n.DEFAULT) -> str:
     explicit = request.query_params.get("lang") or (str(form.get("lang", "")) if form is not None else None)
-    return i18n.negotiate(request.headers.get("accept-language"), explicit, request.cookies.get(i18n.COOKIE))
+    return i18n.negotiate(request.headers.get("accept-language"), explicit, request.cookies.get(i18n.COOKIE), default)
 
 
 def switch_link(url: str, lang: str) -> str:
@@ -136,7 +138,7 @@ class ConsentPages:
     async def consent(self, request: Request) -> Response:
         if request.method == "POST":
             return await self._consent_post(request)
-        lang = page_language(request)
+        lang = page_language(request, default=self.settings.default_language)
         pid = request.query_params.get("req", "")
         pending = self.store.get_pending(pid)
         if pending is None:
@@ -147,7 +149,7 @@ class ConsentPages:
     async def login(self, request: Request) -> Response:
         """Fallback: e-mail + password, checked by DSpace (POST /api/authn/login)."""
         form = await request.form()
-        lang = page_language(request, form)
+        lang = page_language(request, form, self.settings.default_language)
         pid = str(form.get("req", ""))
         pending = self.store.get_pending(pid)
         if pending is None:
@@ -183,7 +185,7 @@ class ConsentPages:
 
     async def _consent_post(self, request: Request) -> Response:
         form = await request.form()
-        lang = page_language(request, form)
+        lang = page_language(request, form, self.settings.default_language)
         pid = str(form.get("req", ""))
         pending = self.store.get_pending(pid)
         if pending is None:
@@ -315,7 +317,7 @@ class UploadPages:
 
     async def handle(self, request: Request) -> Response:
         token = request.path_params["token"]
-        lang = page_language(request)
+        lang = page_language(request, default=self.settings.default_language)
         t = lambda key, **kw: i18n.t(lang, key, **kw)
         upload = self._live(token)
         if upload is None:

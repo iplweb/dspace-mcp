@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 from starlette.testclient import TestClient
 
 from dspace_mcp.app import create_app
@@ -48,10 +50,15 @@ def test_consent_language(settings):
     app = create_app(settings)
     with TestClient(app, base_url="https://repo.example.org") as client:
         pid = _pending(app)
-        pl = client.get(f"/mcp/consent?req={pid}")
+        default = client.get(f"/mcp/consent?req={pid}")
+        assert '<html lang="en"' in default.text  # MCP_DEFAULT_LANGUAGE
+        pl = client.get(f"/mcp/consent?req={pid}", headers={"Accept-Language": "pl-PL,pl;q=0.9"})
         assert '<html lang="pl"' in pl.text and "Zaloguj się, aby połączyć Test client" in pl.text
         assert f"/mcp/consent?req={pid}&amp;lang=en" in pl.text  # switch link
         en = client.get(f"/mcp/consent?req={pid}", headers={"Accept-Language": "en-US,en;q=0.8"})
+        polish_default = create_app(replace(settings, default_language="pl"))
+        with TestClient(polish_default, base_url="https://repo.example.org") as other:
+            assert '<html lang="pl"' in other.get(f"/mcp/consent?req={_pending(polish_default)}").text
         assert '<html lang="en"' in en.text and "Log in to connect Test client" in en.text
         # An explicit choice sticks (cookie), whatever the browser says.
         client.get(f"/mcp/consent?req={pid}&lang=en")

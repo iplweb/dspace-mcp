@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """Rate limiting of the fallback login form (e-mail + password checked by DSpace).
 
 Failed attempts are counted per client address and per e-mail address in a sliding

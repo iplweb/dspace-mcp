@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """End-to-end check of the write tools against a running server and a DSpace with
 the demo data (a collection without workflow and one with a workflow).
 

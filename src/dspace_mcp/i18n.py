@@ -1,6 +1,9 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """User-visible strings of the browser pages (consent, login, upload), in Polish
 and English. The language comes from ?lang=, then the language cookie, then the
-browser's Accept-Language; Polish if nothing matches.
+browser's Accept-Language; the configured default (MCP_DEFAULT_LANGUAGE, English
+unless set) if nothing matches.
 
 Strings are HTML-safe templates: placeholders are filled with already escaped
 values by the caller (pages.py), the strings themselves may contain markup.
@@ -9,7 +12,7 @@ values by the caller (pages.py), the strings themselves may contain markup.
 from typing import Any
 
 LANGUAGES = ("pl", "en")
-DEFAULT = "pl"
+DEFAULT = "en"
 COOKIE = "dspace_mcp_lang"
 
 CATALOG: dict[str, dict[str, str]] = {
@@ -114,8 +117,9 @@ CATALOG: dict[str, dict[str, str]] = {
 }
 
 
-def negotiate(accept_language: str | None, explicit: str | None = None, cookie: str | None = None) -> str:
-    """Pick "pl" or "en": explicit choice, then cookie, then Accept-Language by q-value."""
+def negotiate(accept_language: str | None, explicit: str | None = None, cookie: str | None = None,
+              default: str = DEFAULT) -> str:
+    """Pick "pl" or "en": explicit choice, then cookie, then Accept-Language by q-value, then `default`."""
     for choice in (explicit, cookie):
         if choice in LANGUAGES:
             return choice
@@ -133,7 +137,7 @@ def negotiate(accept_language: str | None, explicit: str | None = None, cookie: 
                     q = 0.0
         if tag in LANGUAGES and q > best_q:
             best, best_q = tag, q
-    return best or DEFAULT
+    return best or (default if default in LANGUAGES else DEFAULT)
 
 
 def t(lang: str, key: str, **values: Any) -> str:

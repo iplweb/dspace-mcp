@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """Read-only DSpace tools. Results are compact dicts, not raw HAL.
 
 Items are read with ?projection=allLanguages: by default DSpace 10 returns only the

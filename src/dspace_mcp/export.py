@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """Export the audit log of writes: dspace-mcp-history [--format jsonl|csv] [--since DATE] [--item UUID].
 
 In the container: docker compose exec mcp dspace-mcp-history --since 2026-01-01 > history.jsonl

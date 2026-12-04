@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 IPLweb Michał Pasternak
 """OAuth 2.1 authorization server for MCP clients, backed by DSpace logins.
 
 The SDK (mcp.server.auth) implements the HTTP endpoints (metadata, /register,
