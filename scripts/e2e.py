@@ -141,6 +141,28 @@ async def run(args) -> None:
                     print(f"  {name}: error={res.is_error} {text[:300]}")
                     if name == "whoami":
                         assert not res.is_error and args.email in text, text
+                # With content in the repository: fetch a real item and its full text.
+                res = await session.call_tool(
+                    "search", {"query": "*", "size": 20, "dso_type": "ITEM"})
+                hits = json.loads(res.content[0].text).get("results", []) if not res.is_error else []
+                for hit in hits:
+                    res = await session.call_tool("get_item", {"item": hit["uuid"]})
+                    print(f"  get_item({hit['name'][:40]}): error={res.is_error} "
+                          f"{res.content[0].text[:300]}")
+                    assert not res.is_error, res.content[0].text
+                    res = await session.call_tool(
+                        "get_full_text", {"id": hit["uuid"], "max_chars": 200})
+                    print(f"  get_full_text: error={res.is_error} {res.content[0].text[:300]}")
+                    if not res.is_error:
+                        break
+                else:
+                    print("  (no items with full text among the first results)")
+                if args.full_text_item:
+                    res = await session.call_tool(
+                        "get_full_text", {"id": args.full_text_item, "max_chars": 300})
+                    print(f"  get_full_text({args.full_text_item}): error={res.is_error} "
+                          f"{res.content[0].text[:500]}")
+                    assert not res.is_error and '"text": null' not in res.content[0].text
     print("  token:", storage.tokens.access_token[:8], "... refresh:", bool(storage.tokens.refresh_token))
 
     # Refresh grant, then revoke, then the access token must stop working.
@@ -205,6 +227,7 @@ def main() -> None:
     p.add_argument("--password", required=True)
     p.add_argument("--db", help="server database: also test DSpace token renewal and expiry")
     p.add_argument("--mode", choices=["cookie", "form"], default="cookie")
+    p.add_argument("--full-text-item", help="UUID of an item that has a TEXT bundle")
     args = p.parse_args()
     asyncio.run(run(args))
     print("OK")
