@@ -10,6 +10,13 @@ def _int(name: str, default: int) -> int:
     return int(value) if value else default
 
 
+def _bool(name: str, default: bool) -> bool:
+    value = os.environ.get(name, "").strip().lower()
+    if not value:
+        return default
+    return value in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class Settings:
     # Public address of the DSpace UI (login page, links in tool results).
@@ -29,6 +36,21 @@ class Settings:
     dspace_renew_margin: int = 600
     # How often the background task looks for DSpace tokens to renew.
     renew_interval: int = 120
+    # Files for new submissions: base64 in a tool argument (goes through the model,
+    # so keep it small), and fetched from a URL or uploaded through a one-time link.
+    max_base64_bytes: int = 10 * 1024 * 1024
+    max_file_bytes: int = 100 * 1024 * 1024
+    upload_link_ttl: int = 1800
+    # A preview's confirmation token is valid this long.
+    confirm_ttl: int = 900
+    # Add "Edited via MCP by ..." to dc.description.provenance on applied edits.
+    provenance: bool = True
+    # Allow fetching file URLs on private/loopback addresses (tests only; SSRF otherwise).
+    fetch_allow_private: bool = False
+
+    @property
+    def upload_dir(self) -> str:
+        return os.path.join(os.path.dirname(os.path.abspath(self.db_path)), "uploads")
 
     @property
     def path_prefix(self) -> str:
@@ -57,4 +79,10 @@ class Settings:
             access_token_ttl=_int("MCP_ACCESS_TOKEN_TTL", 3600),
             refresh_token_ttl=_int("MCP_REFRESH_TOKEN_TTL", 30 * 86400),
             grant_max_age=_int("MCP_GRANT_MAX_AGE", 90 * 86400),
+            max_base64_bytes=_int("MCP_MAX_BASE64_MB", 10) * 1024 * 1024,
+            max_file_bytes=_int("MCP_MAX_FILE_MB", 100) * 1024 * 1024,
+            upload_link_ttl=_int("MCP_UPLOAD_LINK_TTL", 1800),
+            confirm_ttl=_int("MCP_CONFIRM_TTL", 900),
+            provenance=_bool("MCP_PROVENANCE", True),
+            fetch_allow_private=_bool("MCP_FETCH_ALLOW_PRIVATE", False),
         )

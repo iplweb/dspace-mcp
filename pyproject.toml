@@ -1,16 +1,18 @@
 [project]
 name = "dspace-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server for DSpace, acting on behalf of an OAuth-authenticated DSpace user"
 requires-python = ">=3.13"
 dependencies = [
     "httpx>=0.29.0",
     "mcp>=2.3.0,<3",
+    "python-multipart>=0.0.20",
     "uvicorn>=0.55.0",
 ]
 
 [project.scripts]
 dspace-mcp = "dspace_mcp.app:main"
+dspace-mcp-history = "dspace_mcp.export:main"
 
 [build-system]
 requires = ["uv_build>=0.13,<0.14"]

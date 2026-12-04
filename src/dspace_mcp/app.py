@@ -5,6 +5,7 @@ URL layout (public URL https://host/mcp; the app sees the full path, no prefix s
     /mcp                                        MCP endpoint (Streamable HTTP, Bearer token)
     /mcp/authorize /token /register /revoke     OAuth endpoints (SDK)
     /mcp/consent /mcp/login                     consent page, fallback login form
+    /mcp/upload/<token>                         one-time file upload page (new submissions)
     /.well-known/oauth-protected-resource/mcp   RFC 9728 metadata (SDK)
     /.well-known/oauth-authorization-server/mcp RFC 8414 metadata for issuer https://host/mcp
     /.well-known/oauth-authorization-server     same document, for clients that look at the root
@@ -15,10 +16,13 @@ URL layout (public URL https://host/mcp; the app sees the full path, no prefix s
 import asyncio
 import contextlib
 import logging
+import os
 from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.routes import build_resource_metadata_url, create_protected_resource_routes
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -33,19 +37,43 @@ from . import __version__
 from .config import Settings
 from .dspace import DSpaceAuthError, DSpaceClient, DSpaceError, DSpaceNotFound
 from .grants import GrantManager, GrantRevoked
-from .pages import ConsentPages
-from .provider import SCOPE, DSpaceAccessToken, DSpaceOAuthProvider
+from .pages import ConsentPages, UploadPages
+from .provider import SCOPES, VALID_SCOPES, DSpaceAccessToken, DSpaceOAuthProvider, can_write
 from .store import Store
 from .tools import DSpaceTools
+from .writes import Actor, ItemEdit, NewValue, WriteTools
 
 logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = """Tools for a DSpace institutional repository, used as the logged-in DSpace user:
-results include only what this user may see. Start with `search` (Discovery full-text search
+results include only what this user may see and do. Start with `search` (Discovery full-text search
 with filters) or `browse` (communities and collections). `get_item` gives metadata and files,
-`get_full_text` the text extracted from an item's files. Objects can be given by UUID or handle."""
+`get_full_text` the text extracted from an item's files. Objects can be given by UUID or handle.
+
+Writing needs a connection authorized for "read and write" (scope dspace.write). Every write is
+two steps: a preview tool returns the exact change and a confirm_token; show the preview to the
+user and call the apply/submit tool with the token only after the user approves.
+- Edit metadata: preview_metadata_edit (one or many items) -> apply_metadata_edit.
+- New submission from a file: list_submission_collections -> describe_submission_form (fields,
+  required ones, allowed values) -> read the file yourself and propose the metadata -> give the
+  file as file_base64 (if you have the bytes), file_url, or create_upload_link (the user uploads it
+  in the browser; use this when you cannot pass the raw file) -> prepare_submission -> show the
+  preview -> submit_submission.
+- get_history shows recorded writes (who, when, what changed). Nothing can be deleted with these tools."""
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+# Computes a change without writing it to DSpace.
+PREVIEW = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+WRITE_DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False,
+                                    openWorldHint=False)
+WRITE_ADDITIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False,
+                                 openWorldHint=False)
+WRITE_FETCHES = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False,
+                                openWorldHint=True)
+READ_ONLY_MESSAGE = (
+    "This connection is read-only (scope dspace.write not granted). To make changes, the user has to "
+    "reconnect the DSpace connector and choose 'read and write' on the consent page."
+)
 OAUTH_PATHS = ("/authorize", "/token", "/register", "/revoke")
 AS_METADATA = "/.well-known/oauth-authorization-server"
 
@@ -56,11 +84,21 @@ class SearchFilter(BaseModel):
     operator: Literal["equals", "contains", "authority", "notequals", "notcontains", "notauthority", "query"] = "equals"
 
 
-def _relocate_oauth_routes(app: Starlette, prefix: str) -> None:
+def _relocate_oauth_routes(app: Starlette, prefix: str, auth: AuthSettings) -> None:
     """The SDK mounts the OAuth endpoints at the app root (/authorize, ...), while the
     metadata advertises them below the issuer URL (/mcp/authorize). Move them there and
-    serve the AS metadata at the RFC 8414 location for an issuer with a path."""
+    serve the AS metadata at the RFC 8414 location for an issuer with a path.
+
+    The protected resource metadata gets scopes_supported: the SDK would take it from
+    required_scopes, which it also demands on every request (a read-only token must work)."""
     routes = app.router.routes
+    prm_path = urlparse(str(build_resource_metadata_url(auth.resource_server_url))).path
+    for i, route in enumerate(routes):
+        if isinstance(route, Route) and route.path == prm_path:
+            routes[i] = create_protected_resource_routes(
+                resource_url=auth.resource_server_url, authorization_servers=[auth.issuer_url],
+                scopes_supported=SCOPES, resource_name="DSpace repository",
+            )[0]
     for i, route in enumerate(routes):
         if isinstance(route, Route) and route.path in OAUTH_PATHS:
             routes[i] = Route(prefix + route.path, endpoint=route.app, methods=list(route.methods or []))
@@ -75,13 +113,16 @@ def create_app(settings: Settings) -> Starlette:
     grants = GrantManager(store, dspace, settings)
     provider = DSpaceOAuthProvider(store, grants, settings)
     tools = DSpaceTools(dspace, settings.dspace_public_url)
+    writes = WriteTools(dspace, store, settings, tools)
     pages = ConsentPages(store, dspace, provider, settings)
+    uploads = UploadPages(store, settings)
     prefix = settings.path_prefix
 
     auth = AuthSettings(
         issuer_url=settings.mcp_public_url,
         resource_server_url=settings.mcp_public_url,
-        client_registration_options=ClientRegistrationOptions(enabled=True, valid_scopes=[SCOPE], default_scopes=[SCOPE]),
+        client_registration_options=ClientRegistrationOptions(enabled=True, valid_scopes=VALID_SCOPES,
+                                                              default_scopes=SCOPES),
         revocation_options=RevocationOptions(enabled=True),
         validate_token_resource=True,
     )
@@ -104,21 +145,49 @@ def create_app(settings: Settings) -> Starlette:
         except GrantRevoked as exc:
             raise ToolError(f"DSpace session ended ({exc}). Reconnect the DSpace connector to log in again.") from None
 
-    async def call(coro_fn, *args) -> Any:
-        token = await user_token()
+    async def guarded(coro) -> Any:
+        """Await a tool implementation; DSpace and input errors become tool errors the model can act on."""
         try:
-            return await coro_fn(token, *args)
+            return await coro
         except DSpaceAuthError:
             raise ToolError("DSpace no longer accepts this session. Reconnect the DSpace connector to log in again.") from None
         except DSpaceNotFound as exc:
             raise ToolError(f"Not found (or not visible to you): {exc}") from None
         except DSpaceError as exc:
+            if exc.status == 403:
+                raise ToolError(f"DSpace refused: the user has no permission for this ({exc}).") from None
+            if exc.status in (400, 422):
+                raise ToolError(f"DSpace rejected the data as invalid ({exc}). Check field names and values "
+                                "(describe_submission_form lists them).") from None
+            if exc.status == 409:
+                raise ToolError(f"Conflict: the object was changed meanwhile ({exc}). Read it again and make a "
+                                "new preview.") from None
             raise ToolError(str(exc)) from None
         except ValueError as exc:
             raise ToolError(str(exc)) from None
         except httpx.HTTPError as exc:
             logger.warning("DSpace request failed: %r", exc)
             raise ToolError("DSpace is not reachable right now.") from None
+
+    async def call(coro_fn, *args) -> Any:
+        token = await user_token()
+        return await guarded(coro_fn(token, *args))
+
+    async def current_actor(write: bool) -> Actor:
+        access = get_access_token()
+        if not isinstance(access, DSpaceAccessToken):
+            raise ToolError("Not authenticated")
+        if write and not can_write(access.scopes):
+            raise ToolError(READ_ONLY_MESSAGE)
+        token = await user_token()
+        grant = store.get_grant(access.grant_id)
+        client = store.get_client(access.client_id) or {}
+        return Actor(grant_id=access.grant_id, token=token, eperson_id=grant.eperson_id, email=grant.email,
+                     name=grant.name, client_id=access.client_id, client_name=client.get("client_name"))
+
+    async def write_call(coro_fn, *args) -> Any:
+        actor = await current_actor(write=True)
+        return await guarded(coro_fn(actor, *args))
 
     @server.tool(annotations=READ_ONLY)
     async def whoami() -> dict[str, Any]:
@@ -171,6 +240,99 @@ def create_app(settings: Settings) -> Starlette:
         """Full text extracted by DSpace from the item's files (the TEXT bundle)."""
         return await call(tools.full_text, id, offset, max_chars)
 
+    # --- Writes -------------------------------------------------------------
+
+    @server.tool(annotations=PREVIEW)
+    async def preview_metadata_edit(
+        edits: Annotated[list[ItemEdit], Field(min_length=1, max_length=100,
+                                               description="Items and their changes; up to 100 items")],
+    ) -> dict[str, Any]:
+        """Preview metadata changes of one or more items (nothing is written). Each change adds, replaces
+        or removes a value of a field; select the value to replace/remove by old_value (every exact match)
+        or position. Returns the before/after diff per item and a confirm_token for apply_metadata_edit.
+        Items that cannot be changed as asked are listed under skipped. Needs write access."""
+        return await write_call(writes.preview_edit, edits)
+
+    @server.tool(annotations=WRITE_DESTRUCTIVE)
+    async def apply_metadata_edit(
+        confirm_token: Annotated[str, Field(description="confirm_token from preview_metadata_edit")],
+    ) -> dict[str, Any]:
+        """Write the previewed metadata changes to DSpace. Call only after the user has seen the preview and
+        approved it. Items changed by someone else since the preview are not touched (result: conflict).
+        Every write is recorded in the history."""
+        return await write_call(writes.apply_edit, confirm_token)
+
+    @server.tool(annotations=READ_ONLY)
+    async def list_submission_collections(
+        query: Annotated[str | None, Field(description="Filter by collection name")] = None,
+        page: Annotated[int, Field(ge=0)] = 0,
+        size: Annotated[int, Field(ge=1, le=100)] = 50,
+    ) -> dict[str, Any]:
+        """Collections the user may submit new items to."""
+        return await call(writes.list_collections, query, page, size)
+
+    @server.tool(annotations=READ_ONLY)
+    async def describe_submission_form(
+        collection: Annotated[str, Field(description="Collection UUID or handle")],
+    ) -> dict[str, Any]:
+        """The submission form of a collection: metadata fields with labels, required flags, input types,
+        hints and allowed values. Use it to propose metadata for prepare_submission."""
+        return await call(writes.describe_form, collection)
+
+    @server.tool(annotations=WRITE_ADDITIVE)
+    async def create_upload_link() -> dict[str, Any]:
+        """A one-time link (valid about 30 minutes) where the user uploads a file in the browser, for
+        clients that cannot pass the raw file bytes (e.g. Claude.ai with a PDF attached to the chat).
+        Then call prepare_submission with the returned upload_id. Needs write access."""
+        actor = await current_actor(write=True)
+        return writes.create_upload_link(actor)
+
+    @server.tool(annotations=WRITE_FETCHES)
+    async def prepare_submission(
+        metadata: Annotated[list[NewValue], Field(
+            description="Metadata of the new item, one entry per value (repeat a field for several authors); "
+            "fields from describe_submission_form. With workspace_item, the given fields replace the draft's.")],
+        collection: Annotated[str | None, Field(description="Collection UUID or handle (new submission)")] = None,
+        workspace_item: Annotated[int | None, Field(
+            description="Id of a draft made by an earlier prepare_submission, to correct or complete it")] = None,
+        file_base64: Annotated[str | None, Field(description="The file, base64-encoded (small files only)")] = None,
+        file_url: Annotated[str | None, Field(description="Public http(s) URL to fetch the file from")] = None,
+        upload_id: Annotated[str | None, Field(description="upload_id from create_upload_link")] = None,
+        file_name: Annotated[str | None, Field(description="File name, e.g. article.pdf")] = None,
+        mimetype: Annotated[str | None, Field(description="MIME type, guessed from the name if omitted")] = None,
+    ) -> dict[str, Any]:
+        """Create (or update) a draft submission in the user's DSpace workspace: set the metadata and attach
+        the file (give one of file_base64, file_url, upload_id). Nothing is submitted: returns a preview with
+        DSpace's validation errors, the license excerpt and a confirm_token for submit_submission."""
+        return await write_call(writes.prepare_submission, collection, workspace_item, metadata, file_base64,
+                                file_url, upload_id, file_name, mimetype)
+
+    @server.tool(annotations=WRITE_ADDITIVE)
+    async def submit_submission(
+        confirm_token: Annotated[str, Field(description="confirm_token from prepare_submission")],
+    ) -> dict[str, Any]:
+        """Accept the collection's deposit license on the user's behalf and submit the draft: it goes to the
+        review workflow, or is published at once if the collection has none. Call only after the user has
+        approved the preview."""
+        return await write_call(writes.submit, confirm_token)
+
+    @server.tool(annotations=READ_ONLY)
+    async def get_history(
+        item: Annotated[str | None, Field(description="Item UUID or handle; omit for recent changes")] = None,
+        since: Annotated[str | None, Field(description="Only entries since this ISO date/time")] = None,
+        include_metadata: Annotated[bool, Field(description="Include the full metadata before and after")] = False,
+        limit: Annotated[int, Field(ge=1, le=200)] = 30,
+        offset: Annotated[int, Field(ge=0)] = 0,
+    ) -> dict[str, Any]:
+        """History of writes made through this MCP server (newest first): time, user, AI client, tool, item,
+        diff, result. Administrators see everyone's changes, other users their own."""
+        actor = await current_actor(write=False)
+        return await guarded(writes.history(actor, item, limit, offset, since, include_metadata))
+
+    @server.custom_route(prefix + "/upload/{token}", methods=["GET", "POST"])
+    async def upload(request: Request):
+        return await uploads.handle(request)
+
     @server.custom_route(prefix + "/consent", methods=["GET", "POST"])
     async def consent(request: Request):
         return await pages.consent(request)
@@ -191,21 +353,39 @@ def create_app(settings: Settings) -> Starlette:
         stateless_http=True,
         json_response=True,
         host=settings.host,
+        # Room for a file_base64 argument (base64 is 4/3 of the file) plus the rest of the request.
+        max_request_body_size=settings.max_base64_bytes * 4 // 3 + 1024 * 1024,
     )
-    _relocate_oauth_routes(app, prefix)
+    _relocate_oauth_routes(app, prefix, auth)
 
     inner_lifespan = app.router.lifespan_context
+
+    async def clean_uploads() -> None:
+        """Delete files of expired or used upload links."""
+        while True:
+            try:
+                for row in store.expired_uploads():
+                    try:
+                        os.unlink(row["path"])
+                    except FileNotFoundError:
+                        pass  # already gone
+                    store.clear_upload_path(row["id"])
+            except Exception:
+                # Keep the loop alive; a failed pass is retried on the next one.
+                logger.exception("Cleaning up upload files failed")
+            await asyncio.sleep(settings.renew_interval)
 
     @contextlib.asynccontextmanager
     async def lifespan(a: Starlette):
         async with inner_lifespan(a):
-            task = asyncio.create_task(grants.run_forever())
+            tasks = [asyncio.create_task(grants.run_forever()), asyncio.create_task(clean_uploads())]
             try:
                 yield
             finally:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                for task in tasks:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
                 await dspace.aclose()
 
     app.router.lifespan_context = lifespan

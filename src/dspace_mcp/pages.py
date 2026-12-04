@@ -5,13 +5,21 @@
 The user is identified by the DSpace UI's own login: the UI keeps the JWT in the
 dsAuthInfo cookie, which the browser also sends here (same host). If it holds a
 valid token, the page asks for consent. Otherwise it links to the DSpace login
-page and offers a plain e-mail + password form as a fallback.
+page and offers a plain e-mail + password form as a fallback. The user also
+chooses the access level: read only (default) or read and write.
+
+The upload page (GET/POST {mcp}/upload/<token>) takes one file for a new
+submission; the secret token in the URL is bound to a grant.
+
+All text comes from i18n.py (Polish or English).
 """
 
 import hashlib
 import hmac
 import logging
+import os
 import secrets
+import time
 from html import escape
 from typing import Any
 from urllib.parse import urlparse
@@ -21,10 +29,12 @@ from mcp.server.auth.provider import construct_redirect_uri
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
+from . import i18n
 from .config import Settings
 from .dspace import UI_TOKEN_COOKIE, DSpaceAuthError, DSpaceClient, DSpaceError, token_from_ui_cookie
+from .files import guess_mimetype, safe_filename
 from .grants import token_expiry
-from .provider import DSpaceOAuthProvider
+from .provider import DSpaceOAuthProvider, granted_scopes, requested_write
 from .store import Store
 
 logger = logging.getLogger(__name__)
@@ -39,12 +49,16 @@ button,.button{font-size:1rem;padding:.5rem 1.1rem;border-radius:6px;border:1px 
 button.secondary,.button.secondary{background:#fff;color:#2b5797}
 label{display:block;margin:.6rem 0 .2rem} input{font-size:1rem;width:100%;padding:.4rem;box-sizing:border-box}
 .muted{color:#666;font-size:.9rem} .error{color:#a00} code{background:#f3f3f3;padding:0 .2rem}
+.lang{float:right;font-size:.9rem} label.choice{display:flex;gap:.5rem;align-items:flex-start;margin:.5rem 0}
+label.choice input{width:auto;margin-top:.3rem}
+input[type=file]{border:2px dashed #2b5797;border-radius:8px;padding:2.5rem 1rem;background:#f5f8fd}
 """
 
 
-def page(title: str, body: str, status: int = 200, cookie: tuple[str, str, bool, str] | None = None) -> HTMLResponse:
+def page(title: str, body: str, status: int = 200, cookies: list[tuple[str, str, bool, str]] | None = None,
+         lang: str = i18n.DEFAULT) -> HTMLResponse:
     html = (
-        f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{escape(title)}</title>'
+        f'<!DOCTYPE html><html lang="{lang}"><head><meta charset="utf-8"><title>{escape(title)}</title>'
         f'<meta name="viewport" content="width=device-width,initial-scale=1"><style>{STYLE}</style></head>'
         f"<body>{body}</body></html>"
     )
@@ -54,10 +68,29 @@ def page(title: str, body: str, status: int = 200, cookie: tuple[str, str, bool,
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["Referrer-Policy"] = "no-referrer"
-    if cookie:
-        name, value, secure, path = cookie
-        resp.set_cookie(name, value, path=path, httponly=True, secure=secure, samesite="strict")
+    for name, value, secure, path in cookies or []:
+        resp.set_cookie(name, value, path=path, httponly=True, secure=secure, samesite="lax" if name == i18n.COOKIE
+                        else "strict", max_age=365 * 86400 if name == i18n.COOKIE else None)
     return resp
+
+
+def page_language(request: Request, form: Any = None) -> str:
+    explicit = request.query_params.get("lang") or (str(form.get("lang", "")) if form is not None else None)
+    return i18n.negotiate(request.headers.get("accept-language"), explicit, request.cookies.get(i18n.COOKIE))
+
+
+def switch_link(url: str, lang: str) -> str:
+    """Link to the same page in the other language."""
+    other = i18n.other(lang)
+    sep = "&" if "?" in url else "?"
+    return f'<a class="lang" href="{escape(f"{url}{sep}lang={other}")}" hreflang="{other}">{i18n.t(lang, "switch")}</a>'
+
+
+def lang_cookie(request: Request, lang: str, secure: bool, path: str) -> list[tuple[str, str, bool, str]]:
+    """Remember a language chosen with the switch link (not one taken from Accept-Language)."""
+    if request.query_params.get("lang") != lang or request.cookies.get(i18n.COOKIE) == lang:
+        return []
+    return [(i18n.COOKIE, lang, secure, path)]
 
 
 class ConsentPages:
@@ -67,6 +100,10 @@ class ConsentPages:
         self.provider = provider
         self.settings = settings
         self._key = store.secret("csrf")
+        self._path = urlparse(settings.mcp_public_url).path or "/"
+
+    def _lang_cookie(self, request: Request, lang: str) -> list[tuple[str, str, bool, str]]:
+        return lang_cookie(request, lang, self.settings.secure_cookies, self._path)
 
     # --- CSRF: the form token is bound to a random per-browser cookie ---------
 
@@ -85,50 +122,56 @@ class ConsentPages:
                 return False
         return True
 
+    def _invalid(self, lang: str) -> HTMLResponse:
+        return page(i18n.t(lang, "error_title"), i18n.t(lang, "invalid_request"), 400, lang=lang)
+
     # --- Handlers -----------------------------------------------------------
 
     async def consent(self, request: Request) -> Response:
         if request.method == "POST":
             return await self._consent_post(request)
+        lang = page_language(request)
         pid = request.query_params.get("req", "")
         pending = self.store.get_pending(pid)
         if pending is None:
-            return self._expired()
+            return self._expired(lang)
         user = await self._current_user(request, pending)
-        return self._render(request, pending, user)
+        return self._render(request, pending, user, lang)
 
     async def login(self, request: Request) -> Response:
         """Fallback: e-mail + password, checked by DSpace (POST /api/authn/login)."""
         form = await request.form()
+        lang = page_language(request, form)
         pid = str(form.get("req", ""))
         pending = self.store.get_pending(pid)
         if pending is None:
-            return self._expired()
+            return self._expired(lang)
         if not self._check_csrf(request, form, pid):
-            return page("Error", "<h1>Invalid request</h1><p>Reload the page and try again.</p>", 400)
+            return self._invalid(lang)
         email = str(form.get("email", "")).strip()
         password = str(form.get("password", ""))
         try:
             token = await self.dspace.login(email, password)
             user = await self.dspace.status(token)
         except DSpaceAuthError:
-            return self._render(request, pending, None, error="DSpace did not accept this e-mail and password.")
+            return self._render(request, pending, None, lang, error=i18n.t(lang, "bad_credentials"))
         except (DSpaceError, httpx.HTTPError) as exc:
             logger.warning("Fallback login failed: %s", exc)
-            return self._render(request, pending, None, error="DSpace is not reachable. Try again later.")
+            return self._render(request, pending, None, lang, error=i18n.t(lang, "dspace_down"))
         if user is None:
-            return self._render(request, pending, None, error="DSpace did not accept this e-mail and password.")
+            return self._render(request, pending, None, lang, error=i18n.t(lang, "bad_credentials"))
         self.store.set_pending_login(pid, token, user)
-        return RedirectResponse(f"{self.settings.mcp_public_url}/consent?req={pid}", status_code=303)
+        return RedirectResponse(f"{self.settings.mcp_public_url}/consent?req={pid}&lang={lang}", status_code=303)
 
     async def _consent_post(self, request: Request) -> Response:
         form = await request.form()
+        lang = page_language(request, form)
         pid = str(form.get("req", ""))
         pending = self.store.get_pending(pid)
         if pending is None:
-            return self._expired()
+            return self._expired(lang)
         if not self._check_csrf(request, form, pid):
-            return page("Error", "<h1>Invalid request</h1><p>Reload the page and try again.</p>", 400)
+            return self._invalid(lang)
         params = pending["params"]
         if form.get("action") != "allow":
             self.store.delete_pending(pid)
@@ -139,19 +182,20 @@ class ConsentPages:
         source_token = await self._current_token(request, pending)
         user = await self._status(source_token) if source_token else None
         if user is None or not user.get("uuid"):
-            return self._render(request, pending, None, error="Your DSpace session has ended. Log in again.")
+            return self._render(request, pending, None, lang, error=i18n.t(lang, "session_ended"))
         try:
             # Our own token, independent of the UI's (which the UI may renew or drop).
             token = await self.dspace.renew(source_token)
             exp = token_expiry(token)
         except DSpaceAuthError:
-            return self._render(request, pending, None, error="Your DSpace session has ended. Log in again.")
+            return self._render(request, pending, None, lang, error=i18n.t(lang, "session_ended"))
         except (DSpaceError, httpx.HTTPError) as exc:
             logger.warning("Token renewal at consent failed: %s", exc)
-            return self._render(request, pending, user, error="DSpace is not reachable. Try again later.")
-        code = self.provider.create_code(pending, user, token, exp)
+            return self._render(request, pending, user, lang, error=i18n.t(lang, "dspace_down"))
+        scopes = granted_scopes(params.get("scopes"), form.get("access") == "write")
+        code = self.provider.create_code(pending, user, token, exp, scopes)
         self.store.delete_pending(pid)
-        logger.info("Grant created for %s, client %s", user.get("email"), pending["client_id"])
+        logger.info("Grant created for %s, client %s, scopes %s", user.get("email"), pending["client_id"], scopes)
         url = construct_redirect_uri(params["redirect_uri"], code=code, state=params.get("state"))
         return RedirectResponse(url, status_code=303)
 
@@ -173,54 +217,142 @@ class ConsentPages:
         token = await self._current_token(request, pending)
         return await self._status(token) if token else None
 
-    def _expired(self) -> HTMLResponse:
-        return page(
-            "Request expired",
-            "<h1>This authorization request has expired</h1>"
-            "<p>Start the connection again from your AI client.</p>",
-            400,
-        )
+    def _expired(self, lang: str) -> HTMLResponse:
+        return page(i18n.t(lang, "expired_title"), i18n.t(lang, "expired"), 400, lang=lang)
 
-    def _render(self, request: Request, pending: dict[str, Any], user: dict[str, Any] | None,
+    def _render(self, request: Request, pending: dict[str, Any], user: dict[str, Any] | None, lang: str,
                 error: str | None = None) -> HTMLResponse:
+        t = lambda key, **kw: i18n.t(lang, key, **kw)
         browser = request.cookies.get(BROWSER_COOKIE) or secrets.token_urlsafe(24)
         pid = pending["id"]
         csrf = self._csrf(browser, pid)
         client = self.store.get_client(pending["client_id"]) or {}
         client_name = escape(client.get("client_name") or pending["client_id"])
         redirect_host = escape(urlparse(pending["params"]["redirect_uri"]).netloc or "")
-        hidden = f'<input type="hidden" name="req" value="{escape(pid)}"><input type="hidden" name="csrf" value="{csrf}">'
+        hidden = (f'<input type="hidden" name="req" value="{escape(pid)}">'
+                  f'<input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="lang" value="{lang}">')
         prefix = escape(self.settings.mcp_public_url)
         err = f'<p class="error">{escape(error)}</p>' if error else ""
+        here = f"{self.settings.mcp_public_url}/consent?req={pid}"
+        switch = switch_link(here, lang)
         if user:
-            who = escape(user.get("name") or "")
-            email = escape(user.get("email") or "")
+            if requested_write(pending["params"].get("scopes")):
+                access = (
+                    f"<p>{t('consent_scope')}</p>"
+                    '<label class="choice"><input type="radio" name="access" value="read" checked>'
+                    f"<span>{t('scope_read')}</span></label>"
+                    '<label class="choice"><input type="radio" name="access" value="write">'
+                    f"<span>{t('scope_write')}</span></label>"
+                )
+            else:
+                access = f"<p>{t('scope_read')}</p><p class=\"muted\">{t('scope_write_unavailable')}</p>"
             body = (
-                f"<h1>Allow {client_name} to access DSpace?</h1>{err}"
-                f'<div class="box"><p><b>{client_name}</b> (redirects to <code>{redirect_host}</code>) asks to use '
-                f"DSpace as <b>{who}</b> &lt;{email}&gt;.</p>"
-                "<p>It will see what you can see in DSpace. Read-only tools for now. "
-                "You can revoke the access in the client; it also ends when you log out of DSpace.</p>"
-                f'<form method="post" action="{prefix}/consent">{hidden}'
-                '<button name="action" value="allow">Allow</button> '
-                '<button class="secondary" name="action" value="deny">Deny</button></form></div>'
-                f'<p class="muted">Not you? <a href="{escape(self.settings.dspace_public_url)}/logout" '
-                'target="_blank" rel="noopener">Log out of DSpace</a>, then reload this page.</p>'
+                f"{switch}<h1>{t('consent_h1', client=client_name)}</h1>{err}"
+                f'<div class="box"><form method="post" action="{prefix}/consent">{hidden}'
+                f"<p>{t('consent_who', client=client_name, host=redirect_host, name=escape(user.get('name') or ''),
+                        email=escape(user.get('email') or ''))}</p>"
+                f"{access}<p class=\"muted\">{t('consent_revoke')}</p>"
+                f'<button name="action" value="allow">{t("allow")}</button> '
+                f'<button class="secondary" name="action" value="deny">{t("deny")}</button></form></div>'
+                f'<p class="muted">{t("not_you", logout=escape(self.settings.dspace_public_url) + "/logout")}</p>'
             )
         else:
             ui = escape(self.settings.dspace_public_url)
             body = (
-                f"<h1>Log in to connect {client_name} to DSpace</h1>{err}"
-                '<div class="box"><p>Log in to DSpace in a new tab, then come back here and continue.</p>'
-                f'<p><a class="button" href="{ui}/login" target="_blank" rel="noopener">Log in to DSpace</a> '
-                f'<a class="button secondary" href="{prefix}/consent?req={escape(pid)}">I have logged in, continue</a>'
+                f"{switch}<h1>{t('login_h1', client=client_name)}</h1>{err}"
+                f'<div class="box"><p>{t("login_ui")}</p>'
+                f'<p><a class="button" href="{ui}/login" target="_blank" rel="noopener">{t("login_ui_button")}</a> '
+                f'<a class="button secondary" href="{escape(here)}&amp;lang={lang}">{t("login_continue")}</a>'
                 "</p></div>"
-                '<div class="box"><p class="muted">Or log in here with your DSpace e-mail and password:</p>'
+                f'<div class="box"><p class="muted">{t("login_form_intro")}</p>'
                 f'<form method="post" action="{prefix}/login">{hidden}'
-                '<label for="email">E-mail</label><input id="email" name="email" type="email" autocomplete="username" required>'
-                '<label for="password">Password</label>'
+                f'<label for="email">{t("email")}</label>'
+                '<input id="email" name="email" type="email" autocomplete="username" required>'
+                f'<label for="password">{t("password")}</label>'
                 '<input id="password" name="password" type="password" autocomplete="current-password" required>'
-                '<p><button>Log in</button></p></form></div>'
+                f'<p><button>{t("login")}</button></p></form></div>'
             )
-        path = urlparse(self.settings.mcp_public_url).path or "/"
-        return page("DSpace – authorize", body, cookie=(BROWSER_COOKIE, browser, self.settings.secure_cookies, path))
+        cookies = [(BROWSER_COOKIE, browser, self.settings.secure_cookies, self._path), *self._lang_cookie(request, lang)]
+        return page(t("authorize_title"), body, cookies=cookies, lang=lang)
+
+
+class UploadPages:
+    """GET/POST {mcp}/upload/<token>: one file for a new submission, from the browser."""
+
+    def __init__(self, store: Store, settings: Settings):
+        self.store = store
+        self.settings = settings
+        self._path = urlparse(settings.mcp_public_url).path or "/"
+
+    def _live(self, token: str) -> dict[str, Any] | None:
+        row = self.store.get_upload_by_token(token)
+        if row is None or row["consumed"] or row["expires"] < time.time():
+            return None
+        grant = self.store.get_grant(row["grant_id"])
+        if grant is None or grant.revoked:
+            return None
+        return {**row, "grant": grant}
+
+    async def handle(self, request: Request) -> Response:
+        token = request.path_params["token"]
+        lang = page_language(request)
+        t = lambda key, **kw: i18n.t(lang, key, **kw)
+        upload = self._live(token)
+        if upload is None:
+            return page(t("upload_title"), t("upload_gone"), 404, lang=lang)
+        limit = self.settings.max_file_bytes
+        error = ""
+        if request.method == "POST":
+            length = request.headers.get("content-length", "")
+            if length.isdigit() and int(length) > limit + 64 * 1024:
+                error = t("upload_too_large", limit=i18n.human_size(limit))
+            else:
+                done = await self._receive(request, upload, lang)
+                if isinstance(done, Response):
+                    return done
+                error = done
+        client = self.store.get_client(upload["grant"].client_id) or {}
+        url = f"{self.settings.mcp_public_url}/upload/{token}"
+        until = time.strftime("%H:%M", time.localtime(upload["expires"]))
+        current = ""
+        if upload["uploaded"]:
+            current = f'<p class="muted">✓ {escape(upload["name"])} ({i18n.human_size(upload["size"])})</p>'
+        body = (
+            f"{switch_link(url, lang)}<h1>{t('upload_h1')}</h1>"
+            f'{f"<p class=error>{escape(error)}</p>" if error else ""}'
+            f'<div class="box"><p>{t("upload_intro", client=escape(client.get("client_name") or "MCP"),
+                                       name=escape(upload["grant"].name or upload["grant"].email or ""),
+                                       limit=i18n.human_size(limit))}</p>{current}'
+            f'<form method="post" action="{escape(url)}?lang={lang}" enctype="multipart/form-data">'
+            f'<label for="file">{t("upload_file")}</label><input id="file" name="file" type="file" required>'
+            f'<p><button>{t("upload_button")}</button></p></form>'
+            f'<p class="muted">{t("upload_expires", time=until)}</p></div>'
+        )
+        return page(t("upload_title"), body, 400 if error else 200, lang=lang,
+                    cookies=lang_cookie(request, lang, self.settings.secure_cookies, self._path))
+
+    async def _receive(self, request: Request, upload: dict[str, Any], lang: str) -> Response | str:
+        """Store the posted file; a response on success, an error message otherwise."""
+        limit = self.settings.max_file_bytes
+        form = await request.form(max_files=1, max_fields=5)
+        part = form.get("file")
+        if part is None or isinstance(part, str) or not part.filename:
+            return i18n.t(lang, "upload_no_file")
+        os.makedirs(self.settings.upload_dir, mode=0o700, exist_ok=True)
+        path = os.path.join(self.settings.upload_dir, f"{upload['id']}.bin")
+        size = 0
+        with open(path, "wb") as f:
+            while chunk := await part.read(1024 * 1024):
+                size += len(chunk)
+                if size > limit:
+                    break
+                f.write(chunk)
+        await form.close()
+        if size > limit or size == 0:
+            os.unlink(path)
+            return i18n.t(lang, "upload_too_large", limit=i18n.human_size(limit)) if size else i18n.t(lang, "upload_no_file")
+        name = safe_filename(part.filename)
+        self.store.set_upload_file(upload["id"], path, name, guess_mimetype(name, part.content_type), size)
+        logger.info("Upload %s: %s, %d bytes", upload["id"], name, size)
+        return page(i18n.t(lang, "upload_done_title"),
+                    i18n.t(lang, "upload_done", name=escape(name), size=i18n.human_size(size)), lang=lang)
