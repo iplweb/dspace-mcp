@@ -1,4 +1,6 @@
-"""SQLite storage for OAuth clients, pending authorizations, grants and tokens.
+"""SQLite storage for OAuth clients, pending authorizations, grants and tokens,
+plus the state of write operations: confirmation tokens of previews, one-time
+upload links and the audit log of every write.
 
 A *grant* is one user's consent for one client. It holds the DSpace token the MCP
 server uses on the user's behalf. Access and refresh tokens point to a grant;
@@ -55,7 +57,53 @@ CREATE TABLE IF NOT EXISTS tokens (
     extra TEXT                       -- authorization code: PKCE challenge, redirect URI
 );
 CREATE INDEX IF NOT EXISTS tokens_grant ON tokens(grant_id);
+-- A previewed write, waiting for the human's confirmation (single use).
+CREATE TABLE IF NOT EXISTS confirmations (
+    hash TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    expires REAL NOT NULL,
+    used REAL
+);
+-- One-time upload links: the browser posts a file, a tool call picks it up.
+CREATE TABLE IF NOT EXISTS uploads (
+    id TEXT PRIMARY KEY,
+    hash TEXT NOT NULL UNIQUE,
+    grant_id TEXT NOT NULL,
+    created REAL NOT NULL,
+    expires REAL NOT NULL,
+    path TEXT,
+    name TEXT,
+    mimetype TEXT,
+    size INTEGER,
+    uploaded REAL,
+    consumed REAL
+);
+-- Every write made through the MCP server.
+CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    eperson_id TEXT,
+    email TEXT,
+    client_id TEXT,
+    client_name TEXT,
+    tool TEXT NOT NULL,
+    item_uuid TEXT,
+    handle TEXT,
+    workspace_item TEXT,
+    before TEXT,
+    after TEXT,
+    diff TEXT,
+    result TEXT NOT NULL,            -- ok | error | conflict
+    error TEXT,
+    details TEXT
+);
+CREATE INDEX IF NOT EXISTS audit_item ON audit(item_uuid);
+CREATE INDEX IF NOT EXISTS audit_user ON audit(eperson_id, ts);
 """
+
+AUDIT_JSON_COLUMNS = ("before", "after", "diff", "details")
 
 PENDING_TTL = 600
 CODE_TTL = 300
@@ -271,3 +319,115 @@ class Store:
             "UPDATE tokens SET revoked = ? WHERE hash = ? AND revoked IS NULL", (time.time(), token_hash(token))
         )
         return cur.rowcount == 1
+
+    # --- Confirmation tokens of previews ---------------------------------------
+
+    def create_confirmation(self, grant_id: str, kind: str, payload: dict[str, Any], ttl: int) -> tuple[str, float]:
+        token = new_token()
+        expires = time.time() + ttl
+        self._exec(
+            "INSERT INTO confirmations (hash, grant_id, kind, payload, expires) VALUES (?, ?, ?, ?, ?)",
+            (token_hash(token), grant_id, kind, json.dumps(payload), expires),
+        )
+        self._exec("DELETE FROM confirmations WHERE expires < ?", (time.time() - 86400,))
+        return token, expires
+
+    def use_confirmation(self, token: str, grant_id: str, kind: str) -> dict[str, Any]:
+        """Payload of a live confirmation token, marked used. Raises LookupError with the reason."""
+        h = token_hash(token.strip())
+        row = self._one("SELECT * FROM confirmations WHERE hash = ?", (h,))
+        if row is None or row["grant_id"] != grant_id or row["kind"] != kind:
+            raise LookupError("unknown confirmation token (it belongs to another preview type or connection)")
+        if row["used"]:
+            raise LookupError("this confirmation token was already used")
+        if row["expires"] < time.time():
+            raise LookupError("this confirmation token has expired; make a new preview")
+        cur = self._exec("UPDATE confirmations SET used = ? WHERE hash = ? AND used IS NULL", (time.time(), h))
+        if cur.rowcount != 1:
+            raise LookupError("this confirmation token was already used")
+        return json.loads(row["payload"])
+
+    # --- Upload links -----------------------------------------------------------
+
+    def create_upload(self, grant_id: str, ttl: int) -> tuple[str, str, float]:
+        """(upload id for the tools, secret token for the URL, expiry)."""
+        upload_id = "up-" + secrets.token_hex(6)
+        token = new_token()
+        now = time.time()
+        self._exec(
+            "INSERT INTO uploads (id, hash, grant_id, created, expires) VALUES (?, ?, ?, ?, ?)",
+            (upload_id, token_hash(token), grant_id, now, now + ttl),
+        )
+        return upload_id, token, now + ttl
+
+    def get_upload_by_token(self, token: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM uploads WHERE hash = ?", (token_hash(token),))
+        return dict(row) if row else None
+
+    def get_upload(self, upload_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM uploads WHERE id = ?", (upload_id.strip(),))
+        return dict(row) if row else None
+
+    def set_upload_file(self, upload_id: str, path: str, name: str, mimetype: str, size: int) -> None:
+        self._exec(
+            "UPDATE uploads SET path = ?, name = ?, mimetype = ?, size = ?, uploaded = ? WHERE id = ?",
+            (path, name, mimetype, size, time.time(), upload_id),
+        )
+
+    def consume_upload(self, upload_id: str) -> bool:
+        cur = self._exec("UPDATE uploads SET consumed = ? WHERE id = ? AND consumed IS NULL", (time.time(), upload_id))
+        return cur.rowcount == 1
+
+    def expired_uploads(self) -> list[dict[str, Any]]:
+        """Uploads past their expiry (or consumed) that still have a file on disk."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM uploads WHERE path IS NOT NULL AND (expires < ? OR consumed IS NOT NULL)", (time.time(),)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def clear_upload_path(self, upload_id: str) -> None:
+        self._exec("UPDATE uploads SET path = NULL WHERE id = ?", (upload_id,))
+
+    # --- Audit log ----------------------------------------------------------------
+
+    def audit(self, **entry: Any) -> int:
+        entry.setdefault("ts", time.time())
+        for key in AUDIT_JSON_COLUMNS:
+            if entry.get(key) is not None:
+                entry[key] = json.dumps(entry[key], ensure_ascii=False)
+        cols = ", ".join(entry)
+        marks = ", ".join("?" for _ in entry)
+        cur = self._exec(f"INSERT INTO audit ({cols}) VALUES ({marks})", tuple(entry.values()))
+        return cur.lastrowid
+
+    def history(
+        self,
+        item_uuid: str | None = None,
+        eperson_id: str | None = None,
+        since: float | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        where, args = [], []
+        if item_uuid:
+            where.append("item_uuid = ?")
+            args.append(item_uuid)
+        if eperson_id:
+            where.append("eperson_id = ?")
+            args.append(eperson_id)
+        if since is not None:
+            where.append("ts >= ?")
+            args.append(since)
+        sql = "SELECT * FROM audit" + (" WHERE " + " AND ".join(where) if where else "")
+        sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
+        with self._lock:
+            rows = self._db.execute(sql, (*args, limit, offset)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            for key in AUDIT_JSON_COLUMNS:
+                if d.get(key):
+                    d[key] = json.loads(d[key])
+            out.append(d)
+        return out

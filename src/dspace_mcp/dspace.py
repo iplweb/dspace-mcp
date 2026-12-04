@@ -149,17 +149,18 @@ class DSpaceClient:
     def _check(self, resp: httpx.Response, what: str) -> None:
         if resp.status_code < 400:
             return
+        detail = ""
+        try:
+            body = resp.json()
+            detail = (body.get("message") or "") if isinstance(body, dict) else ""
+        except ValueError:
+            pass  # body is not JSON; the status code says enough
         if resp.status_code == 401:
             raise DSpaceAuthError(f"{what}: DSpace session is not valid", 401)
         if resp.status_code == 403:
-            raise DSpaceError(f"{what}: access denied by DSpace", 403)
+            raise DSpaceError(f"{what}: access denied by DSpace {detail}".strip(), 403)
         if resp.status_code == 404:
             raise DSpaceNotFound(f"{what}: not found", 404)
-        detail = ""
-        try:
-            detail = resp.json().get("message") or ""
-        except ValueError:
-            pass  # body is not JSON; the status code says enough
         raise DSpaceError(f"{what}: HTTP {resp.status_code} {detail}".strip(), resp.status_code)
 
     async def get(self, path: str, token: str, params: Any = None) -> dict[str, Any]:
@@ -192,3 +193,50 @@ class DSpaceClient:
             total = resp.headers.get("Content-Length")
         data = b"".join(chunks)[:max_bytes]
         return data.decode("utf-8", errors="replace"), int(total) if total and total.isdigit() else None
+
+    # --- Writes ---------------------------------------------------------------
+    # DSpace wants the XSRF token (header + cookie) on every modifying request,
+    # also with a Bearer token.
+
+    async def _write_headers(self, token: str, content_type: str | None = None) -> dict[str, str]:
+        xsrf = await self._xsrf(token)
+        headers = {"Authorization": f"Bearer {token}", "X-XSRF-TOKEN": xsrf, "Cookie": f"{XSRF_COOKIE}={xsrf}"}
+        if content_type:
+            headers["Content-Type"] = content_type
+        return headers
+
+    @staticmethod
+    def _json_or_none(resp: httpx.Response) -> dict[str, Any] | None:
+        if not resp.content:
+            return None
+        try:
+            return resp.json()
+        except ValueError:
+            return None
+
+    async def patch(self, path: str, token: str, ops: list[dict[str, Any]], params: Any = None) -> dict[str, Any] | None:
+        headers = await self._write_headers(token, "application/json-patch+json")
+        resp = await self.http.patch(self._url(path), params=params, headers=headers, content=json.dumps(ops))
+        self._check(resp, path)
+        return self._json_or_none(resp)
+
+    async def post_json(self, path: str, token: str, body: Any = None, params: Any = None) -> dict[str, Any] | None:
+        headers = await self._write_headers(token, "application/json")
+        resp = await self.http.post(self._url(path), params=params, headers=headers, content=json.dumps(body or {}))
+        self._check(resp, path)
+        return self._json_or_none(resp)
+
+    async def post_uri_list(self, path: str, token: str, uris: list[str], params: Any = None) -> dict[str, Any] | None:
+        headers = await self._write_headers(token, "text/uri-list")
+        resp = await self.http.post(self._url(path), params=params, headers=headers, content="\n".join(uris))
+        self._check(resp, path)
+        return self._json_or_none(resp)
+
+    async def post_file(self, path: str, token: str, name: str, fileobj: Any, mimetype: str) -> dict[str, Any] | None:
+        """Multipart upload with the file in the "file" part (submission upload step)."""
+        headers = await self._write_headers(token)
+        resp = await self.http.post(
+            self._url(path), headers=headers, files={"file": (name, fileobj, mimetype)}, timeout=600
+        )
+        self._check(resp, path)
+        return self._json_or_none(resp)

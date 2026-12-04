@@ -68,32 +68,44 @@ def form_fields(html: str, action_suffix: str) -> tuple[str, dict[str, str]]:
     return m.group(1), fields
 
 
-async def browser(auth_url: str, mode: str, args) -> AuthorizationCodeResult:
+# Page texts the script looks for, per language of the consent page.
+TEXTS = {
+    "en": {"login": "Log in to connect", "bad": "did not accept", "allow": "Allow"},
+    "pl": {"login": "Zaloguj się, aby połączyć", "bad": "nie przyjął", "allow": "Zezwól"},
+}
+
+
+async def browser(auth_url: str, mode: str, args, access: str = "read", lang: str = "en") -> AuthorizationCodeResult:
+    """Play the user at the authorization step; access is "read" or "write" (the consent choice)."""
     cookies = {}
     if mode == "cookie":
         cookies["dsAuthInfo"] = await dspace_ui_cookie(args.dspace, args.email, args.password)
-    async with httpx.AsyncClient(cookies=cookies, follow_redirects=False) as http:
+    texts = TEXTS[lang]
+    headers = {"Accept-Language": "pl-PL,pl;q=0.9,en;q=0.5" if lang == "pl" else "en-GB,en;q=0.9"}
+    async with httpx.AsyncClient(cookies=cookies, follow_redirects=False, headers=headers) as http:
         r = await http.get(auth_url)
         assert r.status_code in (302, 307), (r.status_code, r.text)
         consent_url = r.headers["Location"]
         r = await http.get(consent_url)
         assert r.status_code == 200, r.text
+        assert f'<html lang="{lang}"' in r.text, r.text[:300]
         if mode == "form":
-            assert "Log in to connect" in r.text, r.text
+            assert texts["login"] in r.text, r.text
             action, fields = form_fields(r.text, "/login")
             r = await http.post(action, data={**fields, "email": args.email, "password": "wrong"})
-            assert "did not accept" in r.text, r.text
+            assert texts["bad"] in r.text, r.text
             action, fields = form_fields(r.text, "/login")
             r = await http.post(action, data={**fields, "email": args.email, "password": args.password})
             assert r.status_code == 303, (r.status_code, r.text)
             r = await http.get(r.headers["Location"])
-        assert "Allow" in r.text and args.email in r.text, r.text
-        print(f"  consent page shows the user ({mode})")
+        assert texts["allow"] in r.text and args.email in r.text, r.text
+        assert 'name="access" value="write"' in r.text, "consent page offers no write access"
+        print(f"  consent page shows the user ({mode}, {lang})")
         action, fields = form_fields(r.text, "/consent")
         # Without the browser cookie the CSRF check must fail.
         bad = await httpx.AsyncClient().post(action, data={**fields, "action": "allow"})
         assert bad.status_code == 400, bad.status_code
-        r = await http.post(action, data={**fields, "action": "allow"})
+        r = await http.post(action, data={**fields, "action": "allow", "access": access})
         assert r.status_code == 303, (r.status_code, r.text)
         loc = urlparse(r.headers["Location"])
         assert loc.geturl().startswith(REDIRECT), loc
@@ -101,17 +113,16 @@ async def browser(auth_url: str, mode: str, args) -> AuthorizationCodeResult:
         return AuthorizationCodeResult(code=q["code"][0], state=q.get("state", [None])[0])
 
 
-async def run(args) -> None:
+def oauth_client(args, storage: "MemoryStorage", access: str = "read", lang: str = "en") -> OAuthClientProvider:
     pending: dict[str, str] = {}
 
     async def redirect_handler(url: str) -> None:
         pending["url"] = url
 
     async def callback_handler() -> AuthorizationCodeResult:
-        return await browser(pending["url"], args.mode, args)
+        return await browser(pending["url"], args.mode, args, access, lang)
 
-    storage = MemoryStorage()
-    oauth = OAuthClientProvider(
+    return OAuthClientProvider(
         server_url=args.mcp,
         client_metadata=OAuthClientMetadata(
             client_name="e2e test client",
@@ -124,6 +135,11 @@ async def run(args) -> None:
         redirect_handler=redirect_handler,
         callback_handler=callback_handler,
     )
+
+
+async def run(args) -> None:
+    storage = MemoryStorage()
+    oauth = oauth_client(args, storage, "read", args.lang)
     async with httpx2.AsyncClient(auth=oauth, timeout=60) as http:
         async with streamable_http_client(args.mcp, http_client=http) as (read, write):
             async with ClientSession(read, write) as session:
@@ -227,6 +243,7 @@ def main() -> None:
     p.add_argument("--password", required=True)
     p.add_argument("--db", help="server database: also test DSpace token renewal and expiry")
     p.add_argument("--mode", choices=["cookie", "form"], default="cookie")
+    p.add_argument("--lang", choices=["en", "pl"], default="en", help="language of the consent page")
     p.add_argument("--full-text-item", help="UUID of an item that has a TEXT bundle")
     args = p.parse_args()
     asyncio.run(run(args))

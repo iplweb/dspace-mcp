@@ -23,7 +23,27 @@ from .config import Settings
 from .grants import GrantManager, GrantRevoked
 from .store import CODE_TTL, Store
 
-SCOPE = "dspace"
+SCOPE_READ = "dspace.read"
+SCOPE_WRITE = "dspace.write"
+SCOPES = [SCOPE_READ, SCOPE_WRITE]
+# The only scope of version 0.1; clients registered then may still ask for it.
+# Requested, it stands for read + write (the user chooses); granted, it means read only.
+LEGACY_SCOPE = "dspace"
+VALID_SCOPES = [*SCOPES, LEGACY_SCOPE]
+
+
+def requested_write(scopes: list[str] | None) -> bool:
+    """Whether the client asked for write access (no scope parameter = everything)."""
+    return scopes is None or SCOPE_WRITE in scopes or LEGACY_SCOPE in scopes
+
+
+def granted_scopes(requested: list[str] | None, write: bool) -> list[str]:
+    """Scopes the user granted on the consent page; write only if the client asked for it."""
+    return [SCOPE_READ, SCOPE_WRITE] if write and requested_write(requested) else [SCOPE_READ]
+
+
+def can_write(scopes: list[str] | None) -> bool:
+    return SCOPE_WRITE in (scopes or [])
 
 
 class DSpaceAuthorizationCode(AuthorizationCode):
@@ -52,7 +72,13 @@ class DSpaceOAuthProvider:
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         info = self.store.get_client(client_id)
-        return OAuthClientInformationFull.model_validate(info) if info else None
+        if not info:
+            return None
+        # The user picks the access level on the consent page, so any client may ask
+        # for every scope (also clients registered before the scopes existed).
+        own = (info.get("scope") or "").split()
+        info["scope"] = " ".join(dict.fromkeys([*own, *VALID_SCOPES]))
+        return OAuthClientInformationFull.model_validate(info)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         self.store.save_client(client_info.client_id, client_info.model_dump(mode="json", exclude_none=True))
@@ -65,15 +91,17 @@ class DSpaceOAuthProvider:
         pid = self.store.create_pending(client.client_id, params.model_dump(mode="json"))
         return f"{self.settings.mcp_public_url}/consent?req={pid}"
 
-    def create_code(self, pending: dict[str, Any], user: dict[str, Any], dspace_token: str, dspace_exp: float) -> str:
-        """Called by the consent page once the user has agreed."""
+    def create_code(
+        self, pending: dict[str, Any], user: dict[str, Any], dspace_token: str, dspace_exp: float, scopes: list[str]
+    ) -> str:
+        """Called by the consent page once the user has agreed (to `scopes`)."""
         params = AuthorizationParams.model_validate(pending["params"])
         grant_id = self.store.create_grant(pending["client_id"], user, dspace_token, dspace_exp)
         code, _ = self.store.issue(
             "code",
             grant_id,
             pending["client_id"],
-            params.scopes or [SCOPE],
+            scopes,
             params.resource or self.settings.mcp_public_url,
             CODE_TTL,
             extra={

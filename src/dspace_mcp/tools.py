@@ -1,4 +1,8 @@
-"""Read-only DSpace tools. Results are compact dicts, not raw HAL."""
+"""Read-only DSpace tools. Results are compact dicts, not raw HAL.
+
+Items are read with ?projection=allLanguages: by default DSpace 10 returns only the
+values in the request's language when a field has values in several languages.
+"""
 
 import re
 from typing import Any
@@ -200,7 +204,9 @@ class DSpaceTools:
 
     async def get_item(self, token: str, item: str, full_metadata: bool) -> dict[str, Any]:
         uuid = await self.resolve(token, item)
-        data = await self.dspace.get(f"api/core/items/{uuid}", token, {"embed": "owningCollection"})
+        data = await self.dspace.get(
+            f"api/core/items/{uuid}", token, {"embed": "owningCollection", "projection": "allLanguages"}
+        )
         out: dict[str, Any] = {
             "uuid": data.get("uuid"),
             "name": data.get("name"),
