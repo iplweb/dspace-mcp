@@ -12,10 +12,10 @@ plays the browser at the authorization step, either with the DSpace UI cookie
 import argparse
 import asyncio
 import hashlib
-import sqlite3
-import time
 import json
 import re
+import sqlite3
+import time
 from urllib.parse import parse_qs, quote, urlparse
 
 import httpx

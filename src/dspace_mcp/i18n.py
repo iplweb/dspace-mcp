@@ -22,6 +22,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "expired": "<h1>To żądanie autoryzacji wygasło</h1><p>Rozpocznij łączenie ponownie w swoim kliencie AI.</p>",
         "bad_credentials": "DSpace nie przyjął tego adresu e-mail i hasła.",
         "dspace_down": "DSpace jest niedostępny. Spróbuj ponownie później.",
+        "too_many_attempts": "Zbyt wiele nieudanych prób logowania. Spróbuj ponownie za {minutes} min "
+        "albo zaloguj się przez stronę DSpace.",
         "session_ended": "Twoja sesja DSpace wygasła. Zaloguj się ponownie.",
         "authorize_title": "DSpace – autoryzacja",
         "consent_h1": "Zezwolić aplikacji {client} na dostęp do DSpace?",
@@ -69,6 +71,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "expired": "<h1>This authorization request has expired</h1><p>Start the connection again from your AI client.</p>",
         "bad_credentials": "DSpace did not accept this e-mail and password.",
         "dspace_down": "DSpace is not reachable. Try again later.",
+        "too_many_attempts": "Too many failed login attempts. Try again in {minutes} min "
+        "or log in through the DSpace website.",
         "session_ended": "Your DSpace session has ended. Log in again.",
         "authorize_title": "DSpace – authorize",
         "consent_h1": "Allow {client} to access DSpace?",

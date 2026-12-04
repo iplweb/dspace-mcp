@@ -2,9 +2,9 @@
 
 import base64
 import binascii
-from http.cookiejar import CookieJar, DefaultCookiePolicy
 import json
 import logging
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
 from urllib.parse import unquote
 

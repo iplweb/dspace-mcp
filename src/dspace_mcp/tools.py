@@ -275,7 +275,7 @@ class DSpaceTools:
             item_uuid = (bundle.get("_embedded", {}).get("item") or {}).get("uuid")
             wanted = f"{bs.get('name')}.txt"
             if not item_uuid:
-                raise DSpaceNotFound("cannot find the item of this file")
+                raise DSpaceNotFound("cannot find the item of this file") from None
         bundles = await self.dspace.get(f"api/core/items/{item_uuid}/bundles", token, {"embed": "bitstreams", "size": 50})
         texts = [
             bs

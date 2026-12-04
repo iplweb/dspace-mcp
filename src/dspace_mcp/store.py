@@ -4,11 +4,15 @@ upload links and the audit log of every write.
 
 A *grant* is one user's consent for one client. It holds the DSpace token the MCP
 server uses on the user's behalf. Access and refresh tokens point to a grant;
-revoking the grant kills them all. Tokens and codes are stored as SHA-256 hashes.
+revoking the grant kills them all. Tokens and codes are stored as SHA-256 hashes;
+the DSpace tokens (which must be usable) are encrypted with a key kept outside the
+database (crypto.py).
 """
 
 import hashlib
 import json
+import logging
+import os
 import secrets
 import sqlite3
 import threading
@@ -16,6 +20,10 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .crypto import KEY_FILE, DecryptionError, TokenCipher
+
+logger = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -145,7 +153,12 @@ class TokenRow:
 
 
 class Store:
-    def __init__(self, path: str):
+    def __init__(self, path: str, cipher: TokenCipher | None = None):
+        """``cipher`` encrypts the stored DSpace tokens. Without one, the key file next to
+        the database is used (created on first use) when a token is read or written;
+        tools that never touch tokens (the history export) do not need a key."""
+        self._path = path
+        self._cipher = cipher
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
@@ -154,6 +167,16 @@ class Store:
         with self._lock:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(SCHEMA)
+
+    @property
+    def cipher(self) -> TokenCipher:
+        if self._cipher is None:
+            if self._path == ":memory:":
+                self._cipher = TokenCipher.ephemeral()
+            else:
+                key_file = os.path.join(os.path.dirname(os.path.abspath(self._path)), KEY_FILE)
+                self._cipher = TokenCipher.from_config(None, None, key_file)
+        return self._cipher
 
     def _exec(self, sql: str, args: tuple = ()) -> sqlite3.Cursor:
         with self._lock:
@@ -198,18 +221,24 @@ class Store:
         row = self._one("SELECT * FROM pending WHERE id = ?", (pid,))
         if not row or row["created"] + PENDING_TTL < time.time():
             return None
+        try:
+            dspace_token = self.cipher.decrypt(row["dspace_token"])
+        except DecryptionError:
+            logger.warning("Dropping pending authorization %s: its DSpace token cannot be decrypted", pid[:8])
+            self.delete_pending(pid)
+            return None
         return {
             "id": row["id"],
             "client_id": row["client_id"],
             "params": json.loads(row["params"]),
-            "dspace_token": row["dspace_token"],
+            "dspace_token": dspace_token,
             "dspace_user": json.loads(row["dspace_user"]) if row["dspace_user"] else None,
         }
 
     def set_pending_login(self, pid: str, dspace_token: str, user: dict[str, Any]) -> None:
         self._exec(
             "UPDATE pending SET dspace_token = ?, dspace_user = ? WHERE id = ?",
-            (dspace_token, json.dumps(user), pid),
+            (self.cipher.encrypt(dspace_token), json.dumps(user), pid),
         )
 
     def delete_pending(self, pid: str) -> None:
@@ -222,16 +251,59 @@ class Store:
         self._exec(
             "INSERT INTO grants (id, client_id, eperson_id, email, name, dspace_token, dspace_exp, created)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (gid, client_id, user["uuid"], user.get("email"), user.get("name"), dspace_token, dspace_exp, time.time()),
+            (gid, client_id, user["uuid"], user.get("email"), user.get("name"), self.cipher.encrypt(dspace_token),
+             dspace_exp, time.time()),
         )
         return gid
 
     def get_grant(self, gid: str) -> Grant | None:
         row = self._one("SELECT * FROM grants WHERE id = ?", (gid,))
-        return Grant(**dict(row)) if row else None
+        return self._grant(row) if row else None
+
+    def _grant(self, row: sqlite3.Row) -> Grant:
+        data = dict(row)
+        try:
+            data["dspace_token"] = self.cipher.decrypt(data["dspace_token"]) or ""
+        except DecryptionError:
+            reason = "stored DSpace token cannot be decrypted (MCP_SECRET_KEY changed?)"
+            logger.warning("Revoking grant %s: %s", data["id"][:8], reason)
+            self.revoke_grant(data["id"], reason)
+            data.update(dspace_token="", revoked=data["revoked"] or time.time(),
+                        revoke_reason=data["revoke_reason"] or reason)
+        return Grant(**data)
 
     def update_dspace_token(self, gid: str, token: str, exp: float) -> None:
-        self._exec("UPDATE grants SET dspace_token = ?, dspace_exp = ? WHERE id = ?", (token, exp, gid))
+        self._exec("UPDATE grants SET dspace_token = ?, dspace_exp = ? WHERE id = ?",
+                   (self.cipher.encrypt(token), exp, gid))
+
+    def migrate_tokens(self) -> dict[str, int]:
+        """Encrypt DSpace tokens stored in plaintext (databases from before encryption) and
+        re-encrypt those under a previous key. Values that no key can decrypt are dropped:
+        their grant is revoked (the user authorizes the client again)."""
+        counts = {"encrypted": 0, "revoked": 0}
+        with self._lock:
+            grants = self._db.execute(
+                "SELECT id, dspace_token FROM grants WHERE dspace_token != ''").fetchall()
+            pending = self._db.execute(
+                "SELECT id, dspace_token FROM pending WHERE dspace_token IS NOT NULL AND dspace_token != ''"
+            ).fetchall()
+        for table, rows in (("grants", grants), ("pending", pending)):
+            for row in rows:
+                if not self.cipher.needs_rewrite(row["dspace_token"]):
+                    continue
+                try:
+                    plain = self.cipher.decrypt(row["dspace_token"])
+                except DecryptionError:
+                    if table == "grants":
+                        self.revoke_grant(row["id"], "stored DSpace token cannot be decrypted (MCP_SECRET_KEY changed?)")
+                    else:
+                        self.delete_pending(row["id"])
+                    counts["revoked"] += 1
+                    continue
+                self._exec(f"UPDATE {table} SET dspace_token = ? WHERE id = ?",
+                           (self.cipher.encrypt(plain), row["id"]))
+                counts["encrypted"] += 1
+        return counts
 
     def touch_grant(self, gid: str) -> None:
         self._exec("UPDATE grants SET last_used = ? WHERE id = ?", (time.time(), gid))
@@ -255,7 +327,7 @@ class Store:
                 " AND t.revoked IS NULL AND t.expires > ?)",
                 (before, now),
             ).fetchall()
-        return [Grant(**dict(r)) for r in rows]
+        return [self._grant(r) for r in rows]
 
     def expire_unused_grants(self) -> int:
         """Revoke grants without any live token (abandoned by their client)."""

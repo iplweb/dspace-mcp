@@ -4,6 +4,7 @@ version = "0.2.0"
 description = "MCP server for DSpace, acting on behalf of an OAuth-authenticated DSpace user"
 requires-python = ">=3.13"
 dependencies = [
+    "cryptography>=44",
     "httpx>=0.29.0",
     "mcp>=2.3.0,<3",
     "python-multipart>=0.0.20",
@@ -28,3 +29,14 @@ dev = [
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = [
+    "E501",  # long strings and signatures; lines are kept around 120 by hand
+    "E731",  # small lambdas for the translation helper in pages.py
+]

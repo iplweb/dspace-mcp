@@ -35,6 +35,7 @@ from .dspace import UI_TOKEN_COOKIE, DSpaceAuthError, DSpaceClient, DSpaceError,
 from .files import guess_mimetype, safe_filename
 from .grants import token_expiry
 from .provider import DSpaceOAuthProvider, granted_scopes, requested_write
+from .ratelimit import LoginRateLimiter
 from .store import Store
 
 logger = logging.getLogger(__name__)
@@ -94,11 +95,16 @@ def lang_cookie(request: Request, lang: str, secure: bool, path: str) -> list[tu
 
 
 class ConsentPages:
-    def __init__(self, store: Store, dspace: DSpaceClient, provider: DSpaceOAuthProvider, settings: Settings):
+    def __init__(self, store: Store, dspace: DSpaceClient, provider: DSpaceOAuthProvider, settings: Settings,
+                 limiter: LoginRateLimiter | None = None):
         self.store = store
         self.dspace = dspace
         self.provider = provider
         self.settings = settings
+        self.limiter = limiter or LoginRateLimiter(
+            settings.login_max_failures_ip, settings.login_max_failures_email, settings.login_window,
+            settings.login_lockout, settings.login_lockout_max,
+        )
         self._key = store.secret("csrf")
         self._path = urlparse(settings.mcp_public_url).path or "/"
 
@@ -150,16 +156,28 @@ class ConsentPages:
             return self._invalid(lang)
         email = str(form.get("email", "")).strip()
         password = str(form.get("password", ""))
+        ip = request.client.host if request.client else None
+        wait = self.limiter.retry_after(ip, email)
+        if wait:
+            logger.warning("Fallback login refused (rate limit) for %r from %s, retry in %d s", email, ip, wait)
+            resp = self._render(request, pending, None, lang, status=429,
+                                error=i18n.t(lang, "too_many_attempts", minutes=max(1, -(-wait // 60))))
+            resp.headers["Retry-After"] = str(wait)
+            return resp
         try:
             token = await self.dspace.login(email, password)
             user = await self.dspace.status(token)
         except DSpaceAuthError:
+            self.limiter.failure(ip, email)
+            logger.info("Fallback login rejected by DSpace for %r from %s", email, ip)
             return self._render(request, pending, None, lang, error=i18n.t(lang, "bad_credentials"))
         except (DSpaceError, httpx.HTTPError) as exc:
-            logger.warning("Fallback login failed: %s", exc)
+            logger.warning("Fallback login failed: %r", exc)
             return self._render(request, pending, None, lang, error=i18n.t(lang, "dspace_down"))
         if user is None:
+            self.limiter.failure(ip, email)
             return self._render(request, pending, None, lang, error=i18n.t(lang, "bad_credentials"))
+        self.limiter.success(email)
         self.store.set_pending_login(pid, token, user)
         return RedirectResponse(f"{self.settings.mcp_public_url}/consent?req={pid}&lang={lang}", status_code=303)
 
@@ -221,14 +239,16 @@ class ConsentPages:
         return page(i18n.t(lang, "expired_title"), i18n.t(lang, "expired"), 400, lang=lang)
 
     def _render(self, request: Request, pending: dict[str, Any], user: dict[str, Any] | None, lang: str,
-                error: str | None = None) -> HTMLResponse:
+                error: str | None = None, status: int = 200) -> HTMLResponse:
         t = lambda key, **kw: i18n.t(lang, key, **kw)
         browser = request.cookies.get(BROWSER_COOKIE) or secrets.token_urlsafe(24)
         pid = pending["id"]
         csrf = self._csrf(browser, pid)
         client = self.store.get_client(pending["client_id"]) or {}
         client_name = escape(client.get("client_name") or pending["client_id"])
-        redirect_host = escape(urlparse(pending["params"]["redirect_uri"]).netloc or "")
+        redirect = urlparse(pending["params"]["redirect_uri"])
+        # Custom-scheme redirects (desktop apps) have no host: show the scheme instead.
+        redirect_host = escape(redirect.netloc or f"{redirect.scheme}:")
         hidden = (f'<input type="hidden" name="req" value="{escape(pid)}">'
                   f'<input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="lang" value="{lang}">')
         prefix = escape(self.settings.mcp_public_url)
@@ -273,7 +293,7 @@ class ConsentPages:
                 f'<p><button>{t("login")}</button></p></form></div>'
             )
         cookies = [(BROWSER_COOKIE, browser, self.settings.secure_cookies, self._path), *self._lang_cookie(request, lang)]
-        return page(t("authorize_title"), body, cookies=cookies, lang=lang)
+        return page(t("authorize_title"), body, status=status, cookies=cookies, lang=lang)
 
 
 class UploadPages:
@@ -304,7 +324,11 @@ class UploadPages:
         error = ""
         if request.method == "POST":
             length = request.headers.get("content-length", "")
-            if length.isdigit() and int(length) > limit + 64 * 1024:
+            if not length.isdigit():
+                # Browsers always send the length of a form post; without it the size is only
+                # known after the whole body has been spooled to disk.
+                return page(t("upload_title"), t("upload_no_file"), 411, lang=lang)
+            if int(length) > limit + 64 * 1024:
                 error = t("upload_too_large", limit=i18n.human_size(limit))
             else:
                 done = await self._receive(request, upload, lang)

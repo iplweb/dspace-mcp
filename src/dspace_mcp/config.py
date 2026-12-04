@@ -1,7 +1,7 @@
 """Settings, read from the environment."""
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 
@@ -47,10 +47,28 @@ class Settings:
     provenance: bool = True
     # Allow fetching file URLs on private/loopback addresses (tests only; SSRF otherwise).
     fetch_allow_private: bool = False
+    # Key for the DSpace tokens stored in SQLite (crypto.py); unset: a key file in the data directory.
+    secret_key: str | None = field(default=None, repr=False)
+    secret_key_previous: str | None = field(default=None, repr=False)
+    # Proxies whose X-Forwarded-For / X-Forwarded-Proto are trusted (uvicorn's forwarded_allow_ips):
+    # "*", or comma-separated addresses/networks of the reverse proxy.
+    forwarded_allow_ips: str = "*"
+    # Fallback login form: failed attempts allowed per client address and per e-mail within
+    # login_window seconds; past that the address / e-mail is locked out for login_lockout
+    # seconds, doubled with each further lockout (up to login_lockout_max).
+    login_max_failures_ip: int = 20
+    login_max_failures_email: int = 5
+    login_window: int = 900
+    login_lockout: int = 300
+    login_lockout_max: int = 86400
 
     @property
     def upload_dir(self) -> str:
         return os.path.join(os.path.dirname(os.path.abspath(self.db_path)), "uploads")
+
+    @property
+    def key_file(self) -> str:
+        return os.path.join(os.path.dirname(os.path.abspath(self.db_path)), "secret.key")
 
     @property
     def path_prefix(self) -> str:
@@ -66,12 +84,16 @@ class Settings:
         public = os.environ.get("DSPACE_PUBLIC_URL", "").strip().rstrip("/")
         if not public:
             raise SystemExit("DSPACE_PUBLIC_URL is not set")
+        rest_url = os.environ.get("DSPACE_REST_URL", "").strip().rstrip("/")
+        if not rest_url:
+            raise SystemExit("DSPACE_REST_URL is not set (the DSpace REST API as reachable from this service, "
+                             "e.g. http://backend:8080/server)")
         mcp_url = os.environ.get("MCP_PUBLIC_URL", "").strip().rstrip("/") or f"{public}/mcp"
         if not urlparse(mcp_url).path.strip("/"):
             raise SystemExit("MCP_PUBLIC_URL must have a path, e.g. https://host/mcp")
         return cls(
             dspace_public_url=public,
-            dspace_rest_url=os.environ.get("DSPACE_REST_URL", "http://backend:8080/server").rstrip("/"),
+            dspace_rest_url=rest_url,
             mcp_public_url=mcp_url,
             db_path=os.environ.get("MCP_DB_PATH", "/data/mcp.sqlite3"),
             host=os.environ.get("MCP_HOST", "0.0.0.0"),
@@ -85,4 +107,12 @@ class Settings:
             confirm_ttl=_int("MCP_CONFIRM_TTL", 900),
             provenance=_bool("MCP_PROVENANCE", True),
             fetch_allow_private=_bool("MCP_FETCH_ALLOW_PRIVATE", False),
+            secret_key=os.environ.get("MCP_SECRET_KEY") or None,
+            secret_key_previous=os.environ.get("MCP_SECRET_KEY_PREVIOUS") or None,
+            forwarded_allow_ips=os.environ.get("MCP_FORWARDED_ALLOW_IPS", "*").strip() or "*",
+            login_max_failures_ip=_int("MCP_LOGIN_MAX_FAILURES_PER_IP", 20),
+            login_max_failures_email=_int("MCP_LOGIN_MAX_FAILURES_PER_EMAIL", 5),
+            login_window=_int("MCP_LOGIN_WINDOW", 900),
+            login_lockout=_int("MCP_LOGIN_LOCKOUT", 300),
+            login_lockout_max=_int("MCP_LOGIN_LOCKOUT_MAX", 86400),
         )

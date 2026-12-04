@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
@@ -35,6 +36,7 @@ from starlette.routing import Route
 
 from . import __version__
 from .config import Settings
+from .crypto import TokenCipher
 from .dspace import DSpaceAuthError, DSpaceClient, DSpaceError, DSpaceNotFound
 from .grants import GrantManager, GrantRevoked
 from .pages import ConsentPages, UploadPages
@@ -108,7 +110,12 @@ def _relocate_oauth_routes(app: Starlette, prefix: str, auth: AuthSettings) -> N
 
 
 def create_app(settings: Settings) -> Starlette:
-    store = Store(settings.db_path)
+    cipher = TokenCipher.from_config(settings.secret_key, settings.secret_key_previous, settings.key_file)
+    store = Store(settings.db_path, cipher)
+    migrated = store.migrate_tokens()
+    if any(migrated.values()):
+        logger.info("Stored DSpace tokens: %d encrypted with the current key, %d undecryptable (grants revoked)",
+                    migrated["encrypted"], migrated["revoked"])
     dspace = DSpaceClient(settings.dspace_rest_url)
     grants = GrantManager(store, dspace, settings)
     provider = DSpaceOAuthProvider(store, grants, settings)
@@ -391,13 +398,28 @@ def create_app(settings: Settings) -> Starlette:
     app.router.lifespan_context = lifespan
     app.state.store = store
     app.state.grants = grants
+    app.state.consent_pages = pages
     return app
+
+
+SECRET_PATH_RE = re.compile(r"(/upload/)[^/?\s\"]+")
+
+
+class RedactSecretPaths(logging.Filter):
+    """Keep the secret of one-time upload links out of the access log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(SECRET_PATH_RE.sub(r"\1<redacted>", a) if isinstance(a, str) else a
+                                for a in record.args)
+        return True
 
 
 def main() -> None:
     import uvicorn
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("uvicorn.access").addFilter(RedactSecretPaths())
     settings = Settings.from_env()
     logger.info("DSpace MCP %s at %s, DSpace REST %s", __version__, settings.mcp_public_url, settings.dspace_rest_url)
     uvicorn.run(
@@ -405,7 +427,7 @@ def main() -> None:
         host=settings.host,
         port=settings.port,
         proxy_headers=True,
-        forwarded_allow_ips="*",
+        forwarded_allow_ips=settings.forwarded_allow_ips,
         log_level="info",
     )
 

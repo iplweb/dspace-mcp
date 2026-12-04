@@ -210,6 +210,7 @@ name = "dspace-mcp"
 version = "0.2.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "httpx" },
     { name = "mcp" },
     { name = "python-multipart" },
@@ -224,6 +225,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=44" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "mcp", specifier = ">=2.3.0,<3" },
     { name = "python-multipart", specifier = ">=0.0.20" },
