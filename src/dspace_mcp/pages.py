@@ -39,6 +39,7 @@ from .files import guess_mimetype, safe_filename
 from .grants import token_expiry
 from .provider import DSpaceOAuthProvider, granted_scopes, requested_write
 from .ratelimit import LoginRateLimiter
+from .site import SiteTitle
 from .store import Store
 
 logger = logging.getLogger(__name__)
@@ -56,15 +57,19 @@ label{display:block;margin:.6rem 0 .2rem} input{font-size:1rem;width:100%;paddin
 .lang{float:right;font-size:.9rem} label.choice{display:flex;gap:.5rem;align-items:flex-start;margin:.5rem 0}
 label.choice input{width:auto;margin-top:.3rem}
 input[type=file]{border:2px dashed #2b5797;border-radius:8px;padding:2.5rem 1rem;background:#f5f8fd}
+.site{color:#555;font-size:.95rem;margin:0 0 .25rem}
 """
 
 
 def page(title: str, body: str, status: int = 200, cookies: list[tuple[str, str, bool, str]] | None = None,
-         lang: str = i18n.DEFAULT) -> HTMLResponse:
+         lang: str = i18n.DEFAULT, site: str | None = None) -> HTMLResponse:
+    """A page; `site` (the repository's name) goes into the title and above the content."""
+    full_title = f"{title} – {site}" if site else title
+    header = f'<header class="site">{escape(site)}</header>' if site else ""
     html = (
-        f'<!DOCTYPE html><html lang="{lang}"><head><meta charset="utf-8"><title>{escape(title)}</title>'
+        f'<!DOCTYPE html><html lang="{lang}"><head><meta charset="utf-8"><title>{escape(full_title)}</title>'
         f'<meta name="viewport" content="width=device-width,initial-scale=1"><style>{STYLE}</style></head>'
-        f"<body>{body}</body></html>"
+        f"<body>{header}{body}</body></html>"
     )
     resp = HTMLResponse(html, status_code=status)
     # No form-action: after the consent POST the browser is redirected to the client.
@@ -97,9 +102,19 @@ def lang_cookie(request: Request, lang: str, secure: bool, path: str) -> list[tu
     return [(i18n.COOKIE, lang, secure, path)]
 
 
-class ConsentPages:
+class SitePages:
+    """Pages that carry the repository's name in the page's language."""
+
+    site: SiteTitle | None = None
+
+    def _page(self, *args: Any, lang: str, **kwargs: Any) -> HTMLResponse:
+        return page(*args, lang=lang, site=self.site.get(lang) if self.site else None, **kwargs)
+
+
+class ConsentPages(SitePages):
     def __init__(self, store: Store, dspace: DSpaceClient, provider: DSpaceOAuthProvider, settings: Settings,
-                 limiter: LoginRateLimiter | None = None):
+                 limiter: LoginRateLimiter | None = None, site: SiteTitle | None = None):
+        self.site = site
         self.store = store
         self.dspace = dspace
         self.provider = provider
@@ -133,7 +148,7 @@ class ConsentPages:
         return True
 
     def _invalid(self, lang: str) -> HTMLResponse:
-        return page(i18n.t(lang, "error_title"), i18n.t(lang, "invalid_request"), 400, lang=lang)
+        return self._page(i18n.t(lang, "error_title"), i18n.t(lang, "invalid_request"), 400, lang=lang)
 
     # --- Handlers -----------------------------------------------------------
 
@@ -240,7 +255,7 @@ class ConsentPages:
         return await self._status(token) if token else None
 
     def _expired(self, lang: str) -> HTMLResponse:
-        return page(i18n.t(lang, "expired_title"), i18n.t(lang, "expired"), 400, lang=lang)
+        return self._page(i18n.t(lang, "expired_title"), i18n.t(lang, "expired"), 400, lang=lang)
 
     def _render(self, request: Request, pending: dict[str, Any], user: dict[str, Any] | None, lang: str,
                 error: str | None = None, status: int = 200) -> HTMLResponse:
@@ -297,13 +312,14 @@ class ConsentPages:
                 f'<p><button>{t("login")}</button></p></form></div>'
             )
         cookies = [(BROWSER_COOKIE, browser, self.settings.secure_cookies, self._path), *self._lang_cookie(request, lang)]
-        return page(t("authorize_title"), body, status=status, cookies=cookies, lang=lang)
+        return self._page(t("authorize_title"), body, status=status, cookies=cookies, lang=lang)
 
 
-class UploadPages:
+class UploadPages(SitePages):
     """GET/POST {mcp}/upload/<token>: one file for a new submission, from the browser."""
 
-    def __init__(self, store: Store, settings: Settings):
+    def __init__(self, store: Store, settings: Settings, site: SiteTitle | None = None):
+        self.site = site
         self.store = store
         self.settings = settings
         self._path = urlparse(settings.mcp_public_url).path or "/"
@@ -323,7 +339,7 @@ class UploadPages:
         t = lambda key, **kw: i18n.t(lang, key, **kw)
         upload = self._live(token)
         if upload is None:
-            return page(t("upload_title"), t("upload_gone"), 404, lang=lang)
+            return self._page(t("upload_title"), t("upload_gone"), 404, lang=lang)
         limit = self.settings.max_file_bytes
         error = ""
         if request.method == "POST":
@@ -331,7 +347,7 @@ class UploadPages:
             if not length.isdigit():
                 # Browsers always send the length of a form post; without it the size is only
                 # known after the whole body has been spooled to disk.
-                return page(t("upload_title"), t("upload_no_file"), 411, lang=lang)
+                return self._page(t("upload_title"), t("upload_no_file"), 411, lang=lang)
             if int(length) > limit + 64 * 1024:
                 error = t("upload_too_large", limit=i18n.human_size(limit))
             else:
@@ -356,7 +372,7 @@ class UploadPages:
             f'<p><button>{t("upload_button")}</button></p></form>'
             f'<p class="muted">{t("upload_expires", time=until)}</p></div>'
         )
-        return page(t("upload_title"), body, 400 if error else 200, lang=lang,
+        return self._page(t("upload_title"), body, 400 if error else 200, lang=lang,
                     cookies=lang_cookie(request, lang, self.settings.secure_cookies, self._path))
 
     async def _receive(self, request: Request, upload: dict[str, Any], lang: str) -> Response | str:
@@ -382,5 +398,5 @@ class UploadPages:
         name = safe_filename(part.filename)
         self.store.set_upload_file(upload["id"], path, name, guess_mimetype(name, part.content_type), size)
         logger.info("Upload %s: %s, %d bytes", upload["id"], name, size)
-        return page(i18n.t(lang, "upload_done_title"),
+        return self._page(i18n.t(lang, "upload_done_title"),
                     i18n.t(lang, "upload_done", name=escape(name), size=i18n.human_size(size)), lang=lang)

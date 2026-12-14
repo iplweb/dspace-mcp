@@ -29,6 +29,8 @@ services:
       MCP_FORWARDED_ALLOW_IPS: "*"
       # Language of the login/consent pages when the browser does not prefer pl or en.
       MCP_DEFAULT_LANGUAGE: en
+      # Name shown to AI clients and on the pages; unset: DSpace's own site name.
+      # MCP_SERVER_TITLE: Example University Repository
       TZ: Europe/London
     volumes:
       - mcp_data:/data
