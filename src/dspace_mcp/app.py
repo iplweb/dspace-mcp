@@ -24,11 +24,13 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 import httpx
+from mcp.server.auth.handlers.metadata import ProtectedResourceMetadataHandler
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.auth.routes import build_resource_metadata_url, create_protected_resource_routes
+from mcp.server.auth.routes import build_resource_metadata_url, cors_middleware
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.shared.auth import ProtectedResourceMetadata
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.applications import Starlette
@@ -44,6 +46,7 @@ from .grants import GrantManager, GrantRevoked
 from .pages import ConsentPages, UploadPages
 from .provider import SCOPES, VALID_SCOPES, DSpaceAccessToken, DSpaceOAuthProvider, can_write
 from .ratelimit import RequestRateLimiter
+from .site import SiteTitle
 from .store import Store
 from .tools import DSpaceTools
 from .writes import Actor, ItemEdit, NewValue, WriteTools
@@ -89,27 +92,43 @@ class SearchFilter(BaseModel):
     operator: Literal["equals", "contains", "authority", "notequals", "notcontains", "notauthority", "query"] = "equals"
 
 
-def _relocate_oauth_routes(app: Starlette, prefix: str, auth: AuthSettings) -> None:
+def _relocate_oauth_routes(app: Starlette, prefix: str, auth: AuthSettings, resource_name: str
+                           ) -> ProtectedResourceMetadataHandler:
     """The SDK mounts the OAuth endpoints at the app root (/authorize, ...), while the
     metadata advertises them below the issuer URL (/mcp/authorize). Move them there and
     serve the AS metadata at the RFC 8414 location for an issuer with a path.
 
     The protected resource metadata gets scopes_supported: the SDK would take it from
-    required_scopes, which it also demands on every request (a read-only token must work)."""
+    required_scopes, which it also demands on every request (a read-only token must work),
+    and the repository's name as resource_name. Returns its handler, whose metadata is
+    replaced when the name changes."""
     routes = app.router.routes
     prm_path = urlparse(str(build_resource_metadata_url(auth.resource_server_url))).path
+    prm = ProtectedResourceMetadataHandler(ProtectedResourceMetadata(
+        resource=auth.resource_server_url, authorization_servers=[auth.issuer_url],
+        scopes_supported=SCOPES, resource_name=resource_name,
+    ))
     for i, route in enumerate(routes):
         if isinstance(route, Route) and route.path == prm_path:
-            routes[i] = create_protected_resource_routes(
-                resource_url=auth.resource_server_url, authorization_servers=[auth.issuer_url],
-                scopes_supported=SCOPES, resource_name="DSpace repository",
-            )[0]
+            routes[i] = Route(prm_path, endpoint=cors_middleware(prm.handle, ["GET", "OPTIONS"]),
+                              methods=["GET", "OPTIONS"])
     for i, route in enumerate(routes):
         if isinstance(route, Route) and route.path in OAUTH_PATHS:
             routes[i] = Route(prefix + route.path, endpoint=route.app, methods=list(route.methods or []))
     meta = next(r for r in routes if isinstance(r, Route) and r.path == AS_METADATA)
     for path in (AS_METADATA + prefix, prefix + AS_METADATA):
         routes.append(Route(path, endpoint=meta.app, methods=list(meta.methods or [])))
+    return prm
+
+
+def set_server_title(server: MCPServer, title: str) -> None:
+    """Change serverInfo.title of a running server (initialize and the 2026 serverInfo stamp).
+
+    The SDK takes the title from the constructor only; it reads Server.title on every
+    initialize, but caches the dump used for the _meta stamp, so that cache is dropped too."""
+    lowlevel = server._lowlevel_server
+    lowlevel.title = title
+    lowlevel.__dict__.pop("_server_info_stamp_source", None)
 
 
 class OAuthEndpointLimits:
@@ -155,20 +174,21 @@ class OAuthEndpointLimits:
         return self.store.count_clients() < self.settings.max_clients
 
 
-def create_app(settings: Settings) -> Starlette:
+def create_app(settings: Settings, dspace: DSpaceClient | None = None) -> Starlette:
     cipher = TokenCipher.from_config(settings.secret_key, settings.secret_key_previous, settings.key_file)
     store = Store(settings.db_path, cipher)
     migrated = store.migrate_tokens()
     if any(migrated.values()):
         logger.info("Stored DSpace tokens: %d encrypted with the current key, %d undecryptable (grants revoked)",
                     migrated["encrypted"], migrated["revoked"])
-    dspace = DSpaceClient(settings.dspace_rest_url)
+    dspace = dspace or DSpaceClient(settings.dspace_rest_url)
+    site = SiteTitle(dspace, settings.server_title, settings.default_language)
     grants = GrantManager(store, dspace, settings)
     provider = DSpaceOAuthProvider(store, grants, settings)
     tools = DSpaceTools(dspace, settings.dspace_public_url)
     writes = WriteTools(dspace, store, settings, tools)
-    pages = ConsentPages(store, dspace, provider, settings)
-    uploads = UploadPages(store, settings)
+    pages = ConsentPages(store, dspace, provider, settings, site=site)
+    uploads = UploadPages(store, settings, site=site)
     prefix = settings.path_prefix
 
     auth = AuthSettings(
@@ -181,7 +201,7 @@ def create_app(settings: Settings) -> Starlette:
     )
     server = MCPServer(
         name="dspace",
-        title="DSpace repository",
+        title=site.get(),
         instructions=INSTRUCTIONS,
         version=__version__,
         auth_server_provider=provider,
@@ -409,7 +429,13 @@ def create_app(settings: Settings) -> Starlette:
         # Room for a file_base64 argument (base64 is 4/3 of the file) plus the rest of the request.
         max_request_body_size=settings.max_base64_bytes * 4 // 3 + 1024 * 1024,
     )
-    _relocate_oauth_routes(app, prefix, auth)
+    prm = _relocate_oauth_routes(app, prefix, auth, site.get())
+
+    def title_changed(title: str) -> None:
+        set_server_title(server, title)
+        prm.metadata = prm.metadata.model_copy(update={"resource_name": title})
+
+    site.on_change = title_changed
     app.add_middleware(OAuthEndpointLimits, prefix=prefix, store=store, settings=settings)
 
     inner_lifespan = app.router.lifespan_context
@@ -432,7 +458,8 @@ def create_app(settings: Settings) -> Starlette:
     @contextlib.asynccontextmanager
     async def lifespan(a: Starlette):
         async with inner_lifespan(a):
-            tasks = [asyncio.create_task(grants.run_forever()), asyncio.create_task(clean_uploads())]
+            tasks = [asyncio.create_task(grants.run_forever()), asyncio.create_task(clean_uploads()),
+                     asyncio.create_task(site.run_forever())]
             try:
                 yield
             finally:
@@ -446,6 +473,8 @@ def create_app(settings: Settings) -> Starlette:
     app.state.store = store
     app.state.grants = grants
     app.state.consent_pages = pages
+    app.state.site = site
+    app.state.mcp_server = server
     return app
 
 

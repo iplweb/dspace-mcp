@@ -39,6 +39,11 @@ Nothing can be deleted through this server.
 - **Every DSpace REST call uses that user's own DSpace token**, kept alive by the
   server (renewed before it expires) and stored encrypted. DSpace decides what is
   visible and what may be changed.
+- **The server presents itself with the repository's name** (`serverInfo.title`,
+  `resource_name` in the protected resource metadata, the consent and upload pages), so
+  several repositories connected to one AI client can be told apart. The name is
+  DSpace's own (`dspace.name`, or the Site's `dc.title` in the page language), read
+  from the public REST API and refreshed hourly; `MCP_SERVER_TITLE` overrides it.
 - Stateless Streamable HTTP transport; state (clients, grants, hashed tokens, audit
   log) lives in one SQLite file.
 
@@ -204,6 +209,7 @@ docker compose exec mcp dspace-mcp-history --item <uuid>          # JSON lines
 | `MCP_SECRET_KEY_PREVIOUS` | – | Comma-separated old keys; values are re-encrypted with the current key at startup |
 | `MCP_FORWARDED_ALLOW_IPS` | `*` | Proxies whose `X-Forwarded-For`/`-Proto` are trusted (addresses or networks) |
 | `MCP_DEFAULT_LANGUAGE` | `en` | Page language (`en` or `pl`) when the browser prefers neither |
+| `MCP_SERVER_TITLE` | DSpace's site name | Repository name shown to AI clients (`serverInfo.title`, OAuth `resource_name`) and on the pages. Unset: read anonymously from `GET /api/core/sites` (the Site's `dc.title` in the page language if it has one, else `dspace.name`), refreshed hourly; `DSpace repository` while DSpace is unreachable |
 | `MCP_ACCESS_TOKEN_TTL` | `3600` | OAuth access token lifetime (s) |
 | `MCP_REFRESH_TOKEN_TTL` | `2592000` | Refresh token lifetime (s, 30 days) |
 | `MCP_GRANT_MAX_AGE` | `7776000` | Maximum age of a connection, whatever the refreshes (s, 90 days) |

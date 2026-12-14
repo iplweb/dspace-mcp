@@ -170,6 +170,12 @@ class DSpaceClient:
         self._check(resp, path)
         return resp.json()
 
+    async def get_public(self, path: str, params: Any = None) -> dict[str, Any]:
+        """An anonymous GET (public data such as the Site object)."""
+        resp = await self.http.get(self._url(path), params=params)
+        self._check(resp, path)
+        return resp.json()
+
     async def get_location(self, path: str, token: str, params: Any = None) -> str:
         """Location of a redirect (used by /api/pid/find)."""
         resp = await self.http.get(self._url(path), params=params, headers={"Authorization": f"Bearer {token}"})

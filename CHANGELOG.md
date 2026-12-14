@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] – 2026-12-14
+
+### Added
+- The server presents itself with the repository's name instead of the generic
+  "DSpace repository": in `serverInfo.title` (MCP `initialize`), as `resource_name` in
+  the OAuth protected resource metadata, and in the title and header of the consent,
+  login and upload pages. Several repositories connected to one AI client can now be
+  told apart. The name is read anonymously from DSpace (`GET /api/core/sites`: the
+  Site's `dc.title` in the page language if present, else `dspace.name`), at startup
+  and then hourly; "DSpace repository" while DSpace cannot be reached (logged as a
+  warning, retried every minute). `MCP_SERVER_TITLE` sets it explicitly.
+  The server's technical name (`serverInfo.name`, `dspace`) is unchanged; the OAuth
+  authorization server metadata (RFC 8414) has no name field and is unchanged too.
+
 ## [0.2.0] – 2026-12-05
 
 First release as a standalone project (previously part of a DSpace Docker stack).

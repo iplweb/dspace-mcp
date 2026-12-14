@@ -28,7 +28,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "too_many_attempts": "Zbyt wiele nieudanych prób logowania. Spróbuj ponownie za {minutes} min "
         "albo zaloguj się przez stronę DSpace.",
         "session_ended": "Twoja sesja DSpace wygasła. Zaloguj się ponownie.",
-        "authorize_title": "DSpace – autoryzacja",
+        "authorize_title": "Autoryzacja",
         "consent_h1": "Zezwolić aplikacji {client} na dostęp do DSpace?",
         "consent_who": "<b>{client}</b> (przekierowuje do <code>{host}</code>) prosi o dostęp do DSpace "
         "jako <b>{name}</b> &lt;{email}&gt;.",
@@ -50,7 +50,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "email": "E-mail",
         "password": "Hasło",
         "login": "Zaloguj",
-        "upload_title": "DSpace – przesyłanie pliku",
+        "upload_title": "Przesyłanie pliku",
         "upload_h1": "Prześlij plik do nowego zgłoszenia",
         "upload_intro": "Asystent AI ({client}) przygotowuje zgłoszenie w DSpace w imieniu <b>{name}</b>. "
         "Przeciągnij plik na pole poniżej albo wybierz go z dysku. Limit: {limit}.",
@@ -77,7 +77,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "too_many_attempts": "Too many failed login attempts. Try again in {minutes} min "
         "or log in through the DSpace website.",
         "session_ended": "Your DSpace session has ended. Log in again.",
-        "authorize_title": "DSpace – authorize",
+        "authorize_title": "Authorize access",
         "consent_h1": "Allow {client} to access DSpace?",
         "consent_who": "<b>{client}</b> (redirects to <code>{host}</code>) asks to use DSpace "
         "as <b>{name}</b> &lt;{email}&gt;.",
@@ -99,7 +99,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "email": "E-mail",
         "password": "Password",
         "login": "Log in",
-        "upload_title": "DSpace – upload a file",
+        "upload_title": "Upload a file",
         "upload_h1": "Upload a file for a new submission",
         "upload_intro": "An AI assistant ({client}) is preparing a DSpace submission on behalf of <b>{name}</b>. "
         "Drag the file onto the field below or choose it. Limit: {limit}.",

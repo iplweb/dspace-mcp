@@ -51,6 +51,8 @@ class Settings:
     provenance: bool = True
     # Language of the browser pages when neither ?lang=, the cookie nor Accept-Language decide: en or pl.
     default_language: str = "en"
+    # Name of the repository shown to AI clients and on the pages; unset: DSpace's site name.
+    server_title: str | None = None
     # Allow fetching file URLs on private/loopback addresses (tests only; SSRF otherwise).
     fetch_allow_private: bool = False
     # Key for the DSpace tokens stored in SQLite (crypto.py); unset: a key file in the data directory.
@@ -130,6 +132,7 @@ class Settings:
             confirm_ttl=_int("MCP_CONFIRM_TTL", 900),
             provenance=_bool("MCP_PROVENANCE", True),
             default_language=os.environ.get("MCP_DEFAULT_LANGUAGE", "en").strip().lower() or "en",
+            server_title=os.environ.get("MCP_SERVER_TITLE", "").strip() or None,
             fetch_allow_private=_bool("MCP_FETCH_ALLOW_PRIVATE", False),
             secret_key=os.environ.get("MCP_SECRET_KEY") or None,
             secret_key_previous=os.environ.get("MCP_SECRET_KEY_PREVIOUS") or None,
