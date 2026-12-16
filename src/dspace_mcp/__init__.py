@@ -2,4 +2,4 @@
 # Copyright (c) 2026 IPLweb Michał Pasternak
 """MCP server for DSpace: acts on behalf of a DSpace user authenticated via OAuth."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
