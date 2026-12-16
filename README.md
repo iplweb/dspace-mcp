@@ -4,7 +4,9 @@ A remote [MCP](https://modelcontextprotocol.io) server for [DSpace](https://dspa
 7 and later. It runs next to your repository at `https://<your-dspace>/mcp`, and lets
 AI assistants (Claude, Claude Code, and other MCP clients) search, read, edit and
 deposit in DSpace **as the person who is logged in, with that person's DSpace
-permissions** — nothing more.
+permissions** — nothing more. Optionally (`MCP_PUBLIC=true`) it also offers an anonymous,
+read-only endpoint at `https://<your-dspace>/mcp/public` that sees only what DSpace shows
+to anonymous visitors.
 
 ## Why
 
@@ -44,6 +46,10 @@ Nothing can be deleted through this server.
   several repositories connected to one AI client can be told apart. The name is
   DSpace's own (`dspace.name`, or the Site's `dc.title` in the page language), read
   from the public REST API and refreshed hourly; `MCP_SERVER_TITLE` overrides it.
+- **Optional public endpoint** (`MCP_PUBLIC=true`): `/mcp/public` needs no login and
+  offers only the read tools (`search`, `get_item`, `browse`, `get_full_text`). Its
+  DSpace calls carry no token, so DSpace answers as for an anonymous visitor: restricted
+  items and files are reported as not found or not public. `/mcp` is unchanged.
 - Stateless Streamable HTTP transport; state (clients, grants, hashed tokens, audit
   log) lives in one SQLite file.
 
@@ -113,6 +119,22 @@ The URL to give any MCP client is `https://<your-dspace>/mcp`.
 - **Other clients** that support remote MCP servers with OAuth (Streamable HTTP)
   work the same way.
 
+### Without logging in (public endpoint)
+
+If the repository enables it (`MCP_PUBLIC=true`), anyone can connect to
+`https://<your-dspace>/mcp/public` without an account: Claude.ai / Claude Desktop add
+it as a custom connector with no authentication step, Claude Code with
+`claude mcp add --transport http dspace-public https://repository.example.org/mcp/public`,
+and any client that speaks Streamable HTTP works, OAuth support or not. It sees public
+content only and cannot change anything; for writing, or for restricted content one
+may see, connect to `/mcp` and log in.
+
+It is a separate address rather than a "continue without logging in" button on the
+consent page because MCP clients decide about login from the server's first answer:
+a 401 at `/mcp` starts OAuth, a 200 at `/mcp/public` connects at once. Clients without
+OAuth support could not use a consent-page option at all, and `/mcp` keeps one
+meaning: the logged-in user.
+
 Files: Claude Code can pass small files directly (`file_base64`, up to 10 MB). In
 Claude.ai the model cannot hand over the raw bytes of an attachment, so the assistant
 gives you a one-time upload link instead, where you drop the file in the browser.
@@ -125,7 +147,7 @@ gives you a one-time upload link instead, where you drop the file in the browser
 | `search` | read | Discovery search with filters, scope, sorting, facets |
 | `get_item` | read | Metadata (all languages), owning collection, files |
 | `browse` | read | Communities and collections |
-| `get_full_text` | read | Text extracted by DSpace (TEXT bundle), in parts |
+| `get_full_text` | read | Text extracted by DSpace (TEXT bundle), in parts; only of files the caller may download |
 | `list_submission_collections` | read | Collections the user may submit to |
 | `describe_submission_form` | read | A collection's submission form: fields, required, hints, allowed values |
 | `get_history` | read | Writes made through this server (admins: everyone's; others: their own) |
@@ -135,7 +157,8 @@ gives you a one-time upload link instead, where you drop the file in the browser
 | `prepare_submission` | write | Creates or updates a draft (workspace item) with metadata and file; returns DSpace's validation errors and a `confirm_token` |
 | `submit_submission` | write | Accepts the deposit license on the user's behalf and submits (workflow or archive) |
 
-Write tools need the *read and write* choice on the consent page (scope
+The public endpoint (`/mcp/public`) has only `search`, `get_item`, `browse` and
+`get_full_text`. Write tools need the *read and write* choice on the consent page (scope
 `dspace.write`). There is no tool to delete items or files; removing a single
 metadata value is an edit. Provenance, accession dates, `dc.identifier.uri`,
 `relation.*` and relationship-derived values cannot be edited. Edits add a
@@ -177,6 +200,23 @@ Please read this before enabling write access for your users.
   with `Retry-After`), the number of registered clients is capped, and unused or
   long-idle registrations are removed periodically. Hosted clients such as Claude.ai
   call `/register` and `/token` from shared addresses, so keep those limits generous.
+- **Public endpoint** (off by default; `MCP_PUBLIC=true` turns it on). It adds no data
+  beyond DSpace's own anonymous REST API (`/server/api`): every DSpace call is made
+  without a token, whatever the client sends, and DSpace's policies decide (an item or
+  file without READ for Anonymous is "not public"). It has no write tools, no
+  `whoami` and no history. Requests are rate limited per client address and in total
+  (`MCP_RATE_PUBLIC`, `MCP_RATE_PUBLIC_TOTAL`; HTTP 429 with `Retry-After`); hosted
+  clients such as Claude.ai send many users' calls from few addresses, so the
+  per-address limit is the smaller guard and the total one protects DSpace.
+- **Extracted text.** `get_full_text` gives the text extracted from a file only if the
+  caller may download that file (DSpace's `canDownload`), on both endpoints. DSpace
+  copies a file's policies to its text when `filter-media` runs, so a file restricted
+  later would otherwise still show through its text (DSpace's own REST API does serve
+  it). By default DSpace keeps the TEXT bundle for administrators only
+  (`core.authorization.restricted-bundle`): then the public endpoint, and logged-in
+  users who are not administrators, get no extracted text at all. A repository that
+  wants public full text removes TEXT from that setting; TEXT bundles created before
+  the change keep no policies until they are created again.
 - **File URLs** (`file_url`) are fetched only from public addresses: every resolved
   address is checked, the connection is pinned to the checked address, redirects are
   re-checked; size limits apply.
@@ -226,6 +266,9 @@ docker compose exec mcp dspace-mcp-history --item <uuid>          # JSON lines
 | `MCP_RATE_REGISTER` | `60/3600` | Client registrations per client address (`N/SECONDS`; `0` = off) |
 | `MCP_RATE_AUTHORIZE` | `60/600` | Authorization requests per client address |
 | `MCP_RATE_TOKEN` | `600/600` | Token requests (code exchange, refresh) per client address |
+| `MCP_PUBLIC` | `false` | Anonymous read-only endpoint at `<MCP_PUBLIC_URL>/public` (see *Without logging in*) |
+| `MCP_RATE_PUBLIC` | `300/600` | Requests to the public endpoint per client address (`N/SECONDS`; `0` = off) |
+| `MCP_RATE_PUBLIC_TOTAL` | `3000/600` | Requests to the public endpoint in total, all addresses together |
 | `MCP_MAX_CLIENTS` | `10000` | Cap on registered OAuth clients (`0` = no cap); over it, registration gets HTTP 503 |
 | `MCP_CLIENT_UNUSED_TTL` | `86400` | Registered clients never used for a login are removed after this (s) |
 | `MCP_CLIENT_IDLE_DAYS` | `30` | Clients without an active connection are removed after this many idle days |
@@ -275,6 +318,14 @@ uv run python scripts/e2e.py --mcp http://localhost:8765/mcp \
   --dspace http://localhost:8080/server --email admin@example.org --password admin --mode form
 uv run python scripts/e2e_write.py --mcp http://localhost:8765/mcp \
   --dspace http://localhost:8080/server --email admin@example.org --password admin --mode form
+```
+
+With `MCP_PUBLIC=true`, check the anonymous endpoint, optionally with the UUID of an
+item or file that is not public (it must be refused) and of a public item:
+
+```sh
+uv run python scripts/e2e_public.py --mcp http://localhost:8765/mcp/public \
+  --public <item uuid> --hidden <item or file uuid>
 ```
 
 `e2e_write.py` creates and submits test items and edits metadata: run it only against

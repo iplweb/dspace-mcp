@@ -6,7 +6,7 @@ host of your choice) under a path, normally `/mcp`. The proxy has to route:
 | Path | Why |
 |------|-----|
 | `/mcp` | the MCP endpoint (Streamable HTTP) |
-| `/mcp/*` | OAuth endpoints (`/mcp/authorize`, `/mcp/token`, `/mcp/register`, `/mcp/revoke`), login, consent and upload pages, `/mcp/healthz` |
+| `/mcp/*` | OAuth endpoints (`/mcp/authorize`, `/mcp/token`, `/mcp/register`, `/mcp/revoke`), login, consent and upload pages, `/mcp/healthz`, and the anonymous endpoint `/mcp/public` (`MCP_PUBLIC=true`) |
 | `/.well-known/oauth-protected-resource/mcp` | RFC 9728 protected resource metadata (clients start here) |
 | `/.well-known/oauth-authorization-server/mcp` | RFC 8414 authorization server metadata for the issuer `https://host/mcp` |
 

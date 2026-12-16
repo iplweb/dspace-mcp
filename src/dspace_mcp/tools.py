@@ -149,13 +149,14 @@ def parse_object_id(value: str) -> tuple[str, str]:
 
 
 class DSpaceTools:
-    """Tool implementations; every call carries the user's DSpace token."""
+    """Tool implementations; every call carries the user's DSpace token, or None (anonymous, public mode)."""
 
     def __init__(self, dspace: DSpaceClient, public_url: str):
         self.dspace = dspace
         self.public_url = public_url.rstrip("/")
+        self._server_url: str | None = None
 
-    async def resolve(self, token: str, value: str) -> str:
+    async def resolve(self, token: str | None, value: str) -> str:
         """UUID of a DSpace object given as a UUID, handle or URL."""
         kind, ident = parse_object_id(value)
         if kind == "uuid":
@@ -180,7 +181,7 @@ class DSpaceTools:
 
     async def search(
         self,
-        token: str,
+        token: str | None,
         query: str,
         dso_type: str | None,
         scope: str | None,
@@ -204,7 +205,7 @@ class DSpaceTools:
         data = await self.dspace.get("api/discover/search/objects", token, params)
         return format_search(self.public_url, data, include_facets)
 
-    async def get_item(self, token: str, item: str, full_metadata: bool) -> dict[str, Any]:
+    async def get_item(self, token: str | None, item: str, full_metadata: bool) -> dict[str, Any]:
         uuid = await self.resolve(token, item)
         data = await self.dspace.get(
             f"api/core/items/{uuid}", token, {"embed": "owningCollection", "projection": "allLanguages"}
@@ -231,7 +232,7 @@ class DSpaceTools:
         out["bundles"] = format_bundles(self.public_url, bundles)
         return out
 
-    async def browse(self, token: str, community: str | None, page: int, size: int) -> dict[str, Any]:
+    async def browse(self, token: str | None, community: str | None, page: int, size: int) -> dict[str, Any]:
         params = {"page": page, "size": size}
         if not community:
             data = await self.dspace.get("api/core/communities/search/top", token, params)
@@ -262,8 +263,26 @@ class DSpaceTools:
             "collections_total": colls.get("page", {}).get("totalElements"),
         }
 
-    async def full_text(self, token: str, ident: str, offset: int, max_chars: int) -> dict[str, Any]:
-        """Extracted text (TEXT bundle) of an item, or of one file of it."""
+    async def can_download(self, token: str | None, bs: dict[str, Any]) -> bool:
+        """Whether the caller may download this file (DSpace's canDownload feature, no download made)."""
+        if not bs.get("uuid"):
+            return False
+        # DSpace accepts only its own server URL (dspace.server.url) here, not the one we call it at.
+        if self._server_url is None:
+            root = await self.dspace.get_public("api")
+            self._server_url = (root.get("dspaceServer") or "").rstrip("/")
+        uri = f"{self._server_url}/api/core/bitstreams/{bs['uuid']}"
+        data = await self.dspace.get(
+            "api/authz/authorizations/search/object", token, {"uri": uri, "feature": "canDownload"}
+        )
+        return bool((data.get("page") or {}).get("totalElements"))
+
+    async def full_text(self, token: str | None, ident: str, offset: int, max_chars: int) -> dict[str, Any]:
+        """Extracted text (TEXT bundle) of an item, or of one file of it.
+
+        Text extracted from a file is given only if the caller may download that file: DSpace copies
+        the file's policies to its text when filter-media runs, so a file restricted afterwards would
+        otherwise still show through its text."""
         uuid = await self.resolve(token, ident)
         try:
             await self.dspace.get(f"api/core/items/{uuid}", token)
@@ -272,35 +291,43 @@ class DSpaceTools:
             bs = await self.dspace.get(f"api/core/bitstreams/{uuid}", token, {"embed": ["bundle/item", "format"]})
             bundle = bs.get("_embedded", {}).get("bundle") or {}
             mimetype = (bs.get("_embedded", {}).get("format") or {}).get("mimetype") or ""
-            if bundle.get("name") == "TEXT" or mimetype.startswith("text/"):
-                return await self._read(token, bs, offset, max_chars)
+            if bundle.get("name") != "TEXT" and mimetype.startswith("text/"):
+                return await self._read(token, bs, offset, max_chars)  # a text file itself
             item_uuid = (bundle.get("_embedded", {}).get("item") or {}).get("uuid")
-            wanted = f"{bs.get('name')}.txt"
+            wanted = bs.get("name") if bundle.get("name") == "TEXT" else f"{bs.get('name')}.txt"
             if not item_uuid:
                 raise DSpaceNotFound("cannot find the item of this file") from None
         bundles = await self.dspace.get(f"api/core/items/{item_uuid}/bundles", token, {"embed": "bitstreams", "size": 50})
-        texts = [
-            bs
-            for b in bundles.get("_embedded", {}).get("bundles", [])
-            if b.get("name") == "TEXT"
-            for bs in b.get("_embedded", {}).get("bitstreams", {}).get("_embedded", {}).get("bitstreams", [])
-        ]
-        if wanted:
-            texts = [t for t in texts if t.get("name") == wanted]
-        if not texts:
-            return {
-                "item": item_uuid,
-                "text": None,
-                "message": "No extracted text (TEXT bundle) for this item. Text is extracted by the "
-                "filter-media task; files may be restricted or not text-extractable.",
-            }
-        result = await self._read(token, texts[0], offset, max_chars)
+        files: dict[str, list[dict[str, Any]]] = {}
+        for b in bundles.get("_embedded", {}).get("bundles", []):
+            files.setdefault(b.get("name"), []).extend(
+                b.get("_embedded", {}).get("bitstreams", {}).get("_embedded", {}).get("bitstreams", []))
+        originals = {bs.get("name"): bs for bs in files.get("ORIGINAL", [])}
+        texts = [t for t in files.get("TEXT", []) if not wanted or t.get("name") == wanted]
+        readable = []
+        for t in texts:
+            source = originals.get((t.get("name") or "").removesuffix(".txt"))
+            if source and await self.can_download(token, source):
+                readable.append(t)
+        if not readable:
+            if texts:
+                message = ("The extracted text is withheld: you may not download the file it was extracted "
+                           "from (or that file cannot be found in the ORIGINAL bundle).")
+            elif token is None:
+                message = ("No public extracted text for this item. DSpace shows extracted text (the TEXT "
+                           "bundle) to administrators only unless the repository makes it public; files may "
+                           "also be restricted or not text-extractable.")
+            else:
+                message = ("No extracted text (TEXT bundle) for this item. Text is extracted by the "
+                           "filter-media task; files may be restricted or not text-extractable.")
+            return {"item": item_uuid, "text": None, "message": message}
+        result = await self._read(token, readable[0], offset, max_chars)
         result["item"] = item_uuid
-        if len(texts) > 1:
-            result["other_texts"] = [{"uuid": t.get("uuid"), "name": t.get("name")} for t in texts[1:]]
+        if len(readable) > 1:
+            result["other_texts"] = [{"uuid": t.get("uuid"), "name": t.get("name")} for t in readable[1:]]
         return result
 
-    async def _read(self, token: str, bs: dict[str, Any], offset: int, max_chars: int) -> dict[str, Any]:
+    async def _read(self, token: str | None, bs: dict[str, Any], offset: int, max_chars: int) -> dict[str, Any]:
         # Characters are approximated by bytes for the read limit (UTF-8 text is mostly ASCII).
         text, total = await self.dspace.get_text(
             f"api/core/bitstreams/{bs['uuid']}/content", token, max_bytes=(offset + max_chars) * 4
