@@ -81,6 +81,13 @@ class Settings:
     max_clients: int = 10000
     client_unused_ttl: int = 86400
     client_idle_ttl: int = 30 * 86400
+    # Public mode: an anonymous, read-only MCP endpoint at <MCP_PUBLIC_URL>/public, which calls
+    # DSpace without a token (sees what DSpace shows to Anonymous). Off unless enabled.
+    public: bool = False
+    # Requests to the public endpoint (count, window seconds), per client address and in total;
+    # count 0 = off. Hosted clients (Claude.ai) send many users' calls from few addresses.
+    rate_public: tuple[int, int] = (300, 600)
+    rate_public_total: tuple[int, int] = (3000, 600)
 
     @property
     def upload_dir(self) -> str:
@@ -94,6 +101,15 @@ class Settings:
     def path_prefix(self) -> str:
         """Path of the MCP endpoint, e.g. "/mcp"; the other routes live below it."""
         return urlparse(self.mcp_public_url).path.rstrip("/")
+
+    @property
+    def public_path(self) -> str:
+        """Path of the anonymous read-only endpoint (public mode)."""
+        return self.path_prefix + "/public"
+
+    @property
+    def public_url(self) -> str:
+        return self.mcp_public_url.rstrip("/") + "/public"
 
     @property
     def secure_cookies(self) -> bool:
@@ -110,7 +126,8 @@ class Settings:
                              "e.g. http://backend:8080/server)")
         try:
             rates = {name: parse_rate(os.environ.get(f"MCP_RATE_{name.upper()}"), default)
-                     for name, default in (("register", (60, 3600)), ("authorize", (60, 600)), ("token", (600, 600)))}
+                     for name, default in (("register", (60, 3600)), ("authorize", (60, 600)), ("token", (600, 600)),
+                                           ("public", (300, 600)), ("public_total", (3000, 600)))}
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         mcp_url = os.environ.get("MCP_PUBLIC_URL", "").strip().rstrip("/") or f"{public}/mcp"
@@ -146,6 +163,9 @@ class Settings:
             rate_authorize=rates["authorize"],
             rate_token=rates["token"],
             max_clients=_int("MCP_MAX_CLIENTS", 10000),
+            public=_bool("MCP_PUBLIC", False),
+            rate_public=rates["public"],
+            rate_public_total=rates["public_total"],
             client_unused_ttl=_int("MCP_CLIENT_UNUSED_TTL", 86400),
             client_idle_ttl=_int("MCP_CLIENT_IDLE_DAYS", 30) * 86400,
         )

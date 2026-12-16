@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Public mode (`MCP_PUBLIC=true`, off by default): an anonymous, read-only MCP endpoint
+  at `<MCP_PUBLIC_URL>/public`, for clients connecting without a DSpace account. It
+  offers `search`, `get_item`, `browse` and `get_full_text`, calls DSpace without a
+  token (DSpace's policies for Anonymous decide what is visible) and reports
+  restricted objects as not public. Rate limited per client address and in total
+  (`MCP_RATE_PUBLIC`, default `300/600`; `MCP_RATE_PUBLIC_TOTAL`, default `3000/600`).
+  The logged-in endpoint `/mcp` and its OAuth flow are unchanged. `/healthz` reports
+  whether public mode is on.
+- `scripts/e2e_public.py`: end-to-end check of the public endpoint.
+
+### Changed
+- `get_full_text` gives the text extracted from a file only if the caller may download
+  that file (DSpace's `canDownload` feature). Before, a file restricted after
+  `filter-media` had run still showed through its extracted text, whose policies DSpace
+  had copied from the file when it was still open. A TEXT file without a matching file
+  in the ORIGINAL bundle is no longer given either.
+
 ## [0.3.0] – 2026-12-14
 
 ### Added

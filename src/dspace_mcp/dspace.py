@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 IPLweb Michał Pasternak
-"""Thin async client for the DSpace REST API, always called with a user's token."""
+"""Thin async client for the DSpace REST API, called with a user's token, or with none
+(token None) for anonymous reads in the public mode."""
 
 import base64
 import binascii
@@ -90,6 +91,11 @@ class DSpaceClient:
     def _url(self, path: str) -> str:
         return f"{self.base_url}/{path.lstrip('/')}"
 
+    @staticmethod
+    def _bearer(token: str | None) -> dict[str, str]:
+        """Authorization header for a user's token; none for an anonymous request (token None)."""
+        return {"Authorization": f"Bearer {token}"} if token else {}
+
     # --- Authentication -----------------------------------------------------
 
     async def _xsrf(self, token: str | None = None) -> str:
@@ -158,6 +164,9 @@ class DSpaceClient:
         except ValueError:
             pass  # body is not JSON; the status code says enough
         if resp.status_code == 401:
+            if "Authorization" not in resp.request.headers:
+                # Anonymous request: DSpace asks for a login, i.e. the object is not public.
+                raise DSpaceError(f"{what}: not public (DSpace requires a login)", 401)
             raise DSpaceAuthError(f"{what}: DSpace session is not valid", 401)
         if resp.status_code == 403:
             raise DSpaceError(f"{what}: access denied by DSpace {detail}".strip(), 403)
@@ -165,8 +174,8 @@ class DSpaceClient:
             raise DSpaceNotFound(f"{what}: not found", 404)
         raise DSpaceError(f"{what}: HTTP {resp.status_code} {detail}".strip(), resp.status_code)
 
-    async def get(self, path: str, token: str, params: Any = None) -> dict[str, Any]:
-        resp = await self.http.get(self._url(path), params=params, headers={"Authorization": f"Bearer {token}"})
+    async def get(self, path: str, token: str | None, params: Any = None) -> dict[str, Any]:
+        resp = await self.http.get(self._url(path), params=params, headers=self._bearer(token))
         self._check(resp, path)
         return resp.json()
 
@@ -176,17 +185,17 @@ class DSpaceClient:
         self._check(resp, path)
         return resp.json()
 
-    async def get_location(self, path: str, token: str, params: Any = None) -> str:
+    async def get_location(self, path: str, token: str | None, params: Any = None) -> str:
         """Location of a redirect (used by /api/pid/find)."""
-        resp = await self.http.get(self._url(path), params=params, headers={"Authorization": f"Bearer {token}"})
+        resp = await self.http.get(self._url(path), params=params, headers=self._bearer(token))
         if resp.status_code in (301, 302, 303, 307, 308):
             return resp.headers["Location"]
         self._check(resp, path)
         raise DSpaceError(f"{path}: expected a redirect, got HTTP {resp.status_code}", resp.status_code)
 
-    async def get_text(self, path: str, token: str, max_bytes: int) -> tuple[str, int | None]:
+    async def get_text(self, path: str, token: str | None, max_bytes: int) -> tuple[str, int | None]:
         """Body as text, read up to max_bytes. Returns (text, total size if known)."""
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = self._bearer(token)
         async with self.http.stream("GET", self._url(path), headers=headers) as resp:
             if resp.status_code >= 400:
                 await resp.aread()

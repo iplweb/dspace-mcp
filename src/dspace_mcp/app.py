@@ -5,6 +5,7 @@
 URL layout (public URL https://host/mcp; the app sees the full path, no prefix stripping):
 
     /mcp                                        MCP endpoint (Streamable HTTP, Bearer token)
+    /mcp/public                                 anonymous read-only MCP endpoint (MCP_PUBLIC=true only)
     /mcp/authorize /token /register /revoke     OAuth endpoints (SDK)
     /mcp/consent /mcp/login                     consent page, fallback login form
     /mcp/upload/<token>                         one-time file upload page (new submissions)
@@ -20,6 +21,7 @@ import contextlib
 import logging
 import os
 import re
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
@@ -68,6 +70,15 @@ user and call the apply/submit tool with the token only after the user approves.
   in the browser; use this when you cannot pass the raw file) -> prepare_submission -> show the
   preview -> submit_submission.
 - get_history shows recorded writes (who, when, what changed). Nothing can be deleted with these tools."""
+
+PUBLIC_INSTRUCTIONS = """Read-only tools for a DSpace institutional repository, without logging in: results include
+only what DSpace shows to anonymous visitors (public items, communities, collections and files). Start
+with `search` (Discovery full-text search with filters) or `browse` (communities and collections).
+`get_item` gives metadata and files, `get_full_text` the text extracted from an item's public files.
+Objects can be given by UUID or handle. Restricted items and files are reported as not found or not
+public. Nothing can be changed here: editing and depositing need the logged-in connector ({url})."""
+NOT_PUBLIC_MESSAGE = ("Not publicly available: {exc}. This connector is anonymous and sees only public "
+                      "content; the logged-in connector ({url}) shows what the user may see.")
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 # Computes a change without writing it to DSpace.
@@ -119,6 +130,57 @@ def _relocate_oauth_routes(app: Starlette, prefix: str, auth: AuthSettings, reso
     for path in (AS_METADATA + prefix, prefix + AS_METADATA):
         routes.append(Route(path, endpoint=meta.app, methods=list(meta.methods or [])))
     return prm
+
+
+def register_read_tools(server: MCPServer, tools: DSpaceTools, call: Callable[..., Awaitable[Any]]) -> None:
+    """The read tools shared by the logged-in and the public endpoint. call(fn, *args) runs
+    fn(token, *args) with the token of the connection (None on the public endpoint)."""
+
+    @server.tool(annotations=READ_ONLY)
+    async def search(
+        query: Annotated[str, Field(description="Search terms (Solr syntax allowed); empty or '*' for everything")] = "",
+        dso_type: Annotated[
+            Literal["ITEM", "COLLECTION", "COMMUNITY"] | None, Field(description="Only objects of this type")
+        ] = "ITEM",
+        scope: Annotated[str | None, Field(description="UUID or handle of a community or collection to search in")] = None,
+        filters: Annotated[list[SearchFilter] | None, Field(description="Discovery filters, combined with AND")] = None,
+        sort: Annotated[str | None, Field(description="e.g. 'dc.date.issued,DESC' or 'dc.title,ASC'; default relevance")] = None,
+        page: Annotated[int, Field(ge=0)] = 0,
+        size: Annotated[int, Field(ge=1, le=100)] = 10,
+        include_facets: Annotated[bool, Field(description="Also return facet counts (authors, subjects, dates...)")] = False,
+    ) -> dict[str, Any]:
+        """Search the repository (DSpace Discovery). Returns hits with title, authors, date,
+        abstract snippet and UUIDs; use get_item for details."""
+        flt = [f.model_dump() for f in filters or []]
+        return await call(tools.search, query, dso_type, scope, flt, sort, page, size, include_facets)
+
+    @server.tool(annotations=READ_ONLY)
+    async def get_item(
+        item: Annotated[str, Field(description="Item UUID, handle (123456789/42) or DSpace URL")],
+        full_metadata: Annotated[bool, Field(description="Include provenance notes")] = False,
+    ) -> dict[str, Any]:
+        """An item's metadata, owning collection and files (bundles with bitstreams)."""
+        return await call(tools.get_item, item, full_metadata)
+
+    @server.tool(annotations=READ_ONLY)
+    async def browse(
+        community: Annotated[
+            str | None, Field(description="Community UUID or handle; omit for the top-level communities")
+        ] = None,
+        page: Annotated[int, Field(ge=0)] = 0,
+        size: Annotated[int, Field(ge=1, le=100)] = 50,
+    ) -> dict[str, Any]:
+        """Browse the hierarchy: top-level communities, or a community's sub-communities and collections."""
+        return await call(tools.browse, community, page, size)
+
+    @server.tool(annotations=READ_ONLY)
+    async def get_full_text(
+        id: Annotated[str, Field(description="Item UUID/handle, or the UUID of one of its files")],
+        offset: Annotated[int, Field(ge=0, description="Character offset, to read long texts in parts")] = 0,
+        max_chars: Annotated[int, Field(ge=100, le=200_000)] = 20_000,
+    ) -> dict[str, Any]:
+        """Full text extracted by DSpace from the item's files (the TEXT bundle)."""
+        return await call(tools.full_text, id, offset, max_chars)
 
 
 def set_server_title(server: MCPServer, title: str) -> None:
@@ -174,6 +236,32 @@ class OAuthEndpointLimits:
         return self.store.count_clients() < self.settings.max_clients
 
 
+class PublicEndpointLimits:
+    """ASGI middleware: rate limits on the anonymous endpoint, per client address and in total
+    (the address as uvicorn reports it, X-Forwarded-For from a trusted proxy)."""
+
+    def __init__(self, app, path: str, settings: Settings):
+        self.app = app
+        self.path = path
+        self.per_ip = RequestRateLimiter(*settings.rate_public)
+        self.total = RequestRateLimiter(*settings.rate_public_total)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope["path"].rstrip("/") != self.path or scope["method"] == "OPTIONS":
+            return await self.app(scope, receive, send)
+        client = scope.get("client")
+        ip = client[0] if client else None
+        wait = self.per_ip.hit(ip) or self.total.hit("*")
+        if wait:
+            logger.warning("Rate limit on the public endpoint for %s, retry in %d s", ip, wait)
+            response = JSONResponse(
+                {"jsonrpc": "2.0", "id": None,
+                 "error": {"code": -32000, "message": f"Too many requests; retry in {wait} s"}},
+                status_code=429, headers={"Retry-After": str(wait)})
+            return await response(scope, receive, send)
+        return await self.app(scope, receive, send)
+
+
 def create_app(settings: Settings, dspace: DSpaceClient | None = None) -> Starlette:
     cipher = TokenCipher.from_config(settings.secret_key, settings.secret_key_previous, settings.key_file)
     store = Store(settings.db_path, cipher)
@@ -218,15 +306,20 @@ def create_app(settings: Settings, dspace: DSpaceClient | None = None) -> Starle
         except GrantRevoked as exc:
             raise ToolError(f"DSpace session ended ({exc}). Reconnect the DSpace connector to log in again.") from None
 
-    async def guarded(coro) -> Any:
-        """Await a tool implementation; DSpace and input errors become tool errors the model can act on."""
+    async def guarded(coro, public: bool = False) -> Any:
+        """Await a tool implementation; DSpace and input errors become tool errors the model can act on.
+        public: an anonymous call (public endpoint), where DSpace refusing means "not public"."""
         try:
             return await coro
         except DSpaceAuthError:
             raise ToolError("DSpace no longer accepts this session. Reconnect the DSpace connector to log in again.") from None
         except DSpaceNotFound as exc:
+            if public:
+                raise ToolError(f"Not found (or not public): {exc}") from None
             raise ToolError(f"Not found (or not visible to you): {exc}") from None
         except DSpaceError as exc:
+            if public and exc.status in (401, 403):
+                raise ToolError(NOT_PUBLIC_MESSAGE.format(exc=exc, url=settings.mcp_public_url)) from None
             if exc.status == 403:
                 raise ToolError(f"DSpace refused: the user has no permission for this ({exc}).") from None
             if exc.status in (400, 422):
@@ -267,51 +360,22 @@ def create_app(settings: Settings, dspace: DSpaceClient | None = None) -> Starle
         """The DSpace user this connector acts as (name, e-mail, groups)."""
         return await call(tools.whoami)
 
-    @server.tool(annotations=READ_ONLY)
-    async def search(
-        query: Annotated[str, Field(description="Search terms (Solr syntax allowed); empty or '*' for everything")] = "",
-        dso_type: Annotated[
-            Literal["ITEM", "COLLECTION", "COMMUNITY"] | None, Field(description="Only objects of this type")
-        ] = "ITEM",
-        scope: Annotated[str | None, Field(description="UUID or handle of a community or collection to search in")] = None,
-        filters: Annotated[list[SearchFilter] | None, Field(description="Discovery filters, combined with AND")] = None,
-        sort: Annotated[str | None, Field(description="e.g. 'dc.date.issued,DESC' or 'dc.title,ASC'; default relevance")] = None,
-        page: Annotated[int, Field(ge=0)] = 0,
-        size: Annotated[int, Field(ge=1, le=100)] = 10,
-        include_facets: Annotated[bool, Field(description="Also return facet counts (authors, subjects, dates...)")] = False,
-    ) -> dict[str, Any]:
-        """Search the repository (DSpace Discovery). Returns hits with title, authors, date,
-        abstract snippet and UUIDs; use get_item for details."""
-        flt = [f.model_dump() for f in filters or []]
-        return await call(tools.search, query, dso_type, scope, flt, sort, page, size, include_facets)
+    register_read_tools(server, tools, call)
 
-    @server.tool(annotations=READ_ONLY)
-    async def get_item(
-        item: Annotated[str, Field(description="Item UUID, handle (123456789/42) or DSpace URL")],
-        full_metadata: Annotated[bool, Field(description="Include provenance notes")] = False,
-    ) -> dict[str, Any]:
-        """An item's metadata, owning collection and files (bundles with bitstreams)."""
-        return await call(tools.get_item, item, full_metadata)
+    public_server = None
+    if settings.public:
+        # A second MCP server without OAuth: the same read tools, every DSpace call anonymous.
+        public_server = MCPServer(
+            name="dspace-public",
+            title=site.get(),
+            instructions=PUBLIC_INSTRUCTIONS.format(url=settings.mcp_public_url),
+            version=__version__,
+        )
 
-    @server.tool(annotations=READ_ONLY)
-    async def browse(
-        community: Annotated[
-            str | None, Field(description="Community UUID or handle; omit for the top-level communities")
-        ] = None,
-        page: Annotated[int, Field(ge=0)] = 0,
-        size: Annotated[int, Field(ge=1, le=100)] = 50,
-    ) -> dict[str, Any]:
-        """Browse the hierarchy: top-level communities, or a community's sub-communities and collections."""
-        return await call(tools.browse, community, page, size)
+        async def public_call(coro_fn, *args) -> Any:
+            return await guarded(coro_fn(None, *args), public=True)
 
-    @server.tool(annotations=READ_ONLY)
-    async def get_full_text(
-        id: Annotated[str, Field(description="Item UUID/handle, or the UUID of one of its files")],
-        offset: Annotated[int, Field(ge=0, description="Character offset, to read long texts in parts")] = 0,
-        max_chars: Annotated[int, Field(ge=100, le=200_000)] = 20_000,
-    ) -> dict[str, Any]:
-        """Full text extracted by DSpace from the item's files (the TEXT bundle)."""
-        return await call(tools.full_text, id, offset, max_chars)
+        register_read_tools(public_server, tools, public_call)
 
     # --- Writes -------------------------------------------------------------
 
@@ -415,7 +479,7 @@ def create_app(settings: Settings, dspace: DSpaceClient | None = None) -> Starle
         return await pages.login(request)
 
     async def healthz(request: Request):
-        return JSONResponse({"ok": True, "version": __version__})
+        return JSONResponse({"ok": True, "version": __version__, "public": settings.public})
 
     # /healthz for the container health check (not routed by the proxy), /mcp/healthz from outside.
     server.custom_route("/healthz", methods=["GET"])(healthz)
@@ -430,15 +494,30 @@ def create_app(settings: Settings, dspace: DSpaceClient | None = None) -> Starle
         max_request_body_size=settings.max_base64_bytes * 4 // 3 + 1024 * 1024,
     )
     prm = _relocate_oauth_routes(app, prefix, auth, site.get())
+    lifespans = [app.router.lifespan_context]
+    if public_server:
+        public_app = public_server.streamable_http_app(
+            streamable_http_path=settings.public_path,
+            stateless_http=True,
+            json_response=True,
+            host=settings.host,
+        )
+        # Only its MCP route: no OAuth routes, no custom routes (they belong to the main server).
+        public_route = next(r for r in public_app.router.routes
+                            if isinstance(r, Route) and r.path == settings.public_path)
+        app.router.routes.insert(0, public_route)
+        lifespans.append(public_app.router.lifespan_context)
 
     def title_changed(title: str) -> None:
         set_server_title(server, title)
+        if public_server:
+            set_server_title(public_server, title)
         prm.metadata = prm.metadata.model_copy(update={"resource_name": title})
 
     site.on_change = title_changed
     app.add_middleware(OAuthEndpointLimits, prefix=prefix, store=store, settings=settings)
-
-    inner_lifespan = app.router.lifespan_context
+    if public_server:
+        app.add_middleware(PublicEndpointLimits, path=settings.public_path, settings=settings)
 
     async def clean_uploads() -> None:
         """Delete files of expired or used upload links."""
@@ -457,7 +536,9 @@ def create_app(settings: Settings, dspace: DSpaceClient | None = None) -> Starle
 
     @contextlib.asynccontextmanager
     async def lifespan(a: Starlette):
-        async with inner_lifespan(a):
+        async with contextlib.AsyncExitStack() as stack:
+            for inner in lifespans:
+                await stack.enter_async_context(inner(a))
             tasks = [asyncio.create_task(grants.run_forever()), asyncio.create_task(clean_uploads()),
                      asyncio.create_task(site.run_forever())]
             try:
@@ -475,6 +556,7 @@ def create_app(settings: Settings, dspace: DSpaceClient | None = None) -> Starle
     app.state.consent_pages = pages
     app.state.site = site
     app.state.mcp_server = server
+    app.state.public_server = public_server
     return app
 
 
