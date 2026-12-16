@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.0] – 2026-12-17
 
 ### Added
 - Public mode (`MCP_PUBLIC=true`, off by default): an anonymous, read-only MCP endpoint
