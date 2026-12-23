@@ -8,6 +8,7 @@ URL layout (public URL https://host/mcp; the app sees the full path, no prefix s
     /mcp/public                                 anonymous read-only MCP endpoint (MCP_PUBLIC=true only)
     /mcp/authorize /token /register /revoke     OAuth endpoints (SDK)
     /mcp/consent /mcp/login                     consent page, fallback login form
+    /mcp/login/second-step, /mcp/two-factor.js  its second step (two-factor login)
     /mcp/upload/<token>                         one-time file upload page (new submissions)
     /.well-known/oauth-protected-resource/mcp   RFC 9728 metadata (SDK)
     /.well-known/oauth-authorization-server/mcp RFC 8414 metadata for issuer https://host/mcp
@@ -477,6 +478,14 @@ def create_app(settings: Settings, dspace: DSpaceClient | None = None) -> Starle
     @server.custom_route(prefix + "/login", methods=["POST"])
     async def login(request: Request):
         return await pages.login(request)
+
+    @server.custom_route(prefix + "/login/second-step", methods=["POST"])
+    async def second_step(request: Request):
+        return await pages.second_step(request)
+
+    @server.custom_route(prefix + "/two-factor.js", methods=["GET"])
+    async def two_factor_js(request: Request):
+        return pages.script()
 
     async def healthz(request: Request):
         return JSONResponse({"ok": True, "version": __version__, "public": settings.public})

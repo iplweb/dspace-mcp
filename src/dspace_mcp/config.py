@@ -30,6 +30,9 @@ class Settings:
     # Public URL of the MCP endpoint; also the OAuth issuer and resource identifier.
     mcp_public_url: str
     db_path: str
+    # dspace-plain-frontend's session token endpoint inside the network; None: only the
+    # Angular UI's login is recognised.
+    plain_session_token_url: str | None = None
     host: str = "0.0.0.0"
     port: int = 8000
     access_token_ttl: int = 3600
@@ -138,6 +141,7 @@ class Settings:
             dspace_rest_url=rest_url,
             mcp_public_url=mcp_url,
             db_path=os.environ.get("MCP_DB_PATH", "/data/mcp.sqlite3"),
+            plain_session_token_url=os.environ.get("PLAIN_SESSION_TOKEN_URL", "").strip() or None,
             host=os.environ.get("MCP_HOST", "0.0.0.0"),
             port=_int("MCP_PORT", 8000),
             access_token_ttl=_int("MCP_ACCESS_TOKEN_TTL", 3600),

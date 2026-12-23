@@ -98,6 +98,9 @@ Apache…) that serves DSpace over HTTPS.
 > (browsers send the UI's `dsAuthInfo` cookie only there). On another host, users log
 > in with the e-mail/password form. Users who log in to DSpace only through
 > Shibboleth, ORCID or another external method need the same-host setup.
+> With dspace-plain-frontend as the UI set `PLAIN_SESSION_TOKEN_URL` as well.
+> Security keys of dspace-iplweb's two-factor login also need the same host;
+> codes work anywhere.
 
 No DSpace configuration changes are needed. The REST API must be reachable from the
 container, and DSpace's CORS settings do not matter (the browser never calls DSpace
@@ -244,6 +247,7 @@ docker compose exec mcp dspace-mcp-history --item <uuid>          # JSON lines
 |----------|---------|---------|
 | `DSPACE_PUBLIC_URL` | **required** | Public URL of the DSpace UI (login link, links in results) |
 | `DSPACE_REST_URL` | **required** | DSpace REST API as reachable from the container, e.g. `http://dspace:8080/server` |
+| `PLAIN_SESSION_TOKEN_URL` | – | With [dspace-plain-frontend](https://github.com/iplweb/dspace-plain-frontend) as the UI: its session endpoint inside the network, e.g. `http://plain:4000/_iplweb/session-info/token` (plain needs `SESSION_TOKEN_HANDOVER=1`). Users logged in there are then recognised on the consent page |
 | `MCP_PUBLIC_URL` | `${DSPACE_PUBLIC_URL}/mcp` | Public URL of the MCP endpoint; also the OAuth issuer. Must have a path |
 | `MCP_SECRET_KEY` | key file in `/data` | Encryption key for stored DSpace tokens, also the source of the CSRF key (`openssl rand -base64 32`, ≥ 16 chars) |
 | `MCP_SECRET_KEY_PREVIOUS` | – | Comma-separated old keys; values are re-encrypted with the current key at startup |

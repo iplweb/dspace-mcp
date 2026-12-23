@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Two-factor login of dspace-iplweb: after the password the login form asks for a code
+  of the authenticator app, a recovery code or a security key. Security keys need `/mcp`
+  on the address of the DSpace UI. Before, such accounts were told that the password was
+  wrong.
+- Users logged in to dspace-plain-frontend are recognised on the consent page, however
+  they logged in (OIDC, SAML, two-factor login, ...): `PLAIN_SESSION_TOKEN_URL`, unset by
+  default. Needs plain with `SESSION_TOKEN_HANDOVER=1`.
+
 ## [0.4.0] – 2026-12-17
 
 ### Added
