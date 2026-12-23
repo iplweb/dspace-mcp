@@ -2,7 +2,7 @@
 # The import package is dspace_mcp; the distribution name avoids the unrelated
 # "dspace-mcp" project on PyPI.
 name = "iplweb-dspace-mcp"
-version = "0.4.0"
+version = "0.5.0"
 description = "Remote MCP server for DSpace 7+: AI assistants work in the repository as the logged-in DSpace user (OAuth 2.1)"
 readme = "README.md"
 license = "BSD-3-Clause"
