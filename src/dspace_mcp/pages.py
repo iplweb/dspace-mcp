@@ -4,11 +4,14 @@
 
 /authorize (SDK) -> provider.authorize() -> GET {mcp}/consent?req=...
 
-The user is identified by the DSpace UI's own login: the UI keeps the JWT in the
-dsAuthInfo cookie, which the browser also sends here (same host). If it holds a
-valid token, the page asks for consent. Otherwise it links to the DSpace login
-page and offers a plain e-mail + password form as a fallback. The user also
-chooses the access level: read only (default) or read and write.
+The user is identified by the DSpace UI's own login: the Angular UI keeps the JWT
+in the dsAuthInfo cookie, which the browser also sends here (same host);
+dspace-plain-frontend keeps it on its server, which is asked for it with the
+session cookie (PLAIN_SESSION_TOKEN_URL). If there is a valid token, the page asks
+for consent. Otherwise it links to the DSpace login page and offers a plain e-mail
++ password form as a fallback, with a second step (a code or a security key) for
+accounts with dspace-iplweb's two-factor login. The user also chooses the access
+level: read only (default) or read and write.
 
 The upload page (GET/POST {mcp}/upload/<token>) takes one file for a new
 submission; the secret token in the URL is bound to a grant.
@@ -18,11 +21,14 @@ All text comes from i18n.py (Polish or English).
 
 import hashlib
 import hmac
+import json
 import logging
 import os
+import re
 import secrets
 import time
 from html import escape
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -34,7 +40,14 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from . import i18n
 from .config import Settings
 from .crypto import derive_secret
-from .dspace import UI_TOKEN_COOKIE, DSpaceAuthError, DSpaceClient, DSpaceError, token_from_ui_cookie
+from .dspace import (
+    PLAIN_COOKIE,
+    UI_TOKEN_COOKIE,
+    DSpaceAuthError,
+    DSpaceClient,
+    DSpaceError,
+    token_from_ui_cookie,
+)
 from .files import guess_mimetype, safe_filename
 from .grants import token_expiry
 from .provider import DSpaceOAuthProvider, granted_scopes, requested_write
@@ -45,6 +58,9 @@ from .store import Store
 logger = logging.getLogger(__name__)
 
 BROWSER_COOKIE = "dspace_mcp_browser"
+TWO_FACTOR_JS = Path(__file__).with_name("two_factor.js")
+# plain_session: 32 random bytes, base64url or hex
+PLAIN_SESSION = re.compile(r"[A-Za-z0-9_-]{16,200}")
 
 STYLE = """
 body{font-family:system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;color:#222;line-height:1.45}
@@ -62,18 +78,21 @@ input[type=file]{border:2px dashed #2b5797;border-radius:8px;padding:2.5rem 1rem
 
 
 def page(title: str, body: str, status: int = 200, cookies: list[tuple[str, str, bool, str]] | None = None,
-         lang: str = i18n.DEFAULT, site: str | None = None) -> HTMLResponse:
-    """A page; `site` (the repository's name) goes into the title and above the content."""
+         lang: str = i18n.DEFAULT, site: str | None = None, script: str | None = None) -> HTMLResponse:
+    """A page; `site` (the repository's name) goes into the title and above the content; `script`: URL of its script."""
     full_title = f"{title} – {site}" if site else title
     header = f'<header class="site">{escape(site)}</header>' if site else ""
     html = (
         f'<!DOCTYPE html><html lang="{lang}"><head><meta charset="utf-8"><title>{escape(full_title)}</title>'
-        f'<meta name="viewport" content="width=device-width,initial-scale=1"><style>{STYLE}</style></head>'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1"><style>{STYLE}</style>'
+        f'{f"<script src={chr(34)}{escape(script)}{chr(34)} defer></script>" if script else ""}</head>'
         f"<body>{header}{body}</body></html>"
     )
     resp = HTMLResponse(html, status_code=status)
     # No form-action: after the consent POST the browser is redirected to the client.
-    resp.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'" + ("; script-src 'self'" if script else "")
+    )
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["Referrer-Policy"] = "no-referrer"
@@ -160,7 +179,7 @@ class ConsentPages(SitePages):
         pending = self.store.get_pending(pid)
         if pending is None:
             return self._expired(lang)
-        user = await self._current_user(request, pending)
+        _, user = await self._current(request, pending)
         return self._render(request, pending, user, lang)
 
     async def login(self, request: Request) -> Response:
@@ -186,7 +205,9 @@ class ConsentPages(SitePages):
         try:
             token = await self.dspace.login(email, password)
             user = await self.dspace.status(token)
-        except DSpaceAuthError:
+        except DSpaceAuthError as exc:
+            if exc.two_factor and exc.two_factor.get("ticket"):
+                return self._render_second_step(request, pending, exc.two_factor, lang)
             self.limiter.failure(ip, email)
             logger.info("Fallback login rejected by DSpace for %r from %s", email, ip)
             return self._render(request, pending, None, lang, error=i18n.t(lang, "bad_credentials"))
@@ -197,8 +218,57 @@ class ConsentPages(SitePages):
             self.limiter.failure(ip, email)
             return self._render(request, pending, None, lang, error=i18n.t(lang, "bad_credentials"))
         self.limiter.success(email)
+        return self._logged_in(pid, token, user, lang)
+
+    def _logged_in(self, pid: str, token: str, user: dict[str, Any], lang: str) -> Response:
         self.store.set_pending_login(pid, token, user)
         return RedirectResponse(f"{self.settings.mcp_public_url}/consent?req={pid}&lang={lang}", status_code=303)
+
+    async def second_step(self, request: Request) -> Response:
+        """Second step of the fallback login: a code or a security key's answer, checked by DSpace.
+
+        The form carries DSpace's ticket for it (valid for minutes, useless without the code),
+        not the password. DSpace limits wrong codes per account; failures count here per address.
+        """
+        form = await request.form()
+        lang = page_language(request, form, self.settings.default_language)
+        pid = str(form.get("req", ""))
+        pending = self.store.get_pending(pid)
+        if pending is None:
+            return self._expired(lang)
+        if not self._check_csrf(request, form, pid):
+            return self._invalid(lang)
+        ip = request.client.host if request.client else None
+        wait = self.limiter.retry_after(ip, None)
+        if wait:
+            logger.warning("Second login step refused (rate limit) from %s, retry in %d s", ip, wait)
+            resp = self._render(request, pending, None, lang, status=429,
+                                error=i18n.t(lang, "too_many_attempts", minutes=max(1, -(-wait // 60))))
+            resp.headers["Retry-After"] = str(wait)
+            return resp
+        try:
+            token = await self.dspace.login_second_step(
+                str(form.get("ticket", "")), str(form.get("code", "")).strip(), str(form.get("assertion", ""))
+            )
+            user = await self.dspace.status(token)
+        except DSpaceAuthError as exc:
+            self.limiter.failure(ip, None)
+            step = exc.two_factor or {}
+            logger.info("Second login step rejected by DSpace from %s (%s)", ip, step.get("error"))
+            if step.get("ticket"):
+                return self._render_second_step(request, pending, step, lang)
+            return self._render(request, pending, None, lang, error=i18n.t(lang, "second_expired"))
+        except (DSpaceError, httpx.HTTPError) as exc:
+            logger.warning("Second login step failed: %r", exc)
+            return self._render(request, pending, None, lang, error=i18n.t(lang, "dspace_down"))
+        if user is None:
+            return self._render(request, pending, None, lang, error=i18n.t(lang, "session_ended"))
+        self.limiter.success(user.get("email"))  # wrong passwords before it, as after a login without this step
+        return self._logged_in(pid, token, user, lang)
+
+    def script(self) -> Response:
+        return Response(TWO_FACTOR_JS.read_text(encoding="utf-8"), media_type="text/javascript",
+                        headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"})
 
     async def _consent_post(self, request: Request) -> Response:
         form = await request.form()
@@ -216,9 +286,8 @@ class ConsentPages(SitePages):
                                          error_description="The user denied access", state=params.get("state"))
             return RedirectResponse(url, status_code=303)
 
-        source_token = await self._current_token(request, pending)
-        user = await self._status(source_token) if source_token else None
-        if user is None or not user.get("uuid"):
+        source_token, user = await self._current(request, pending)
+        if source_token is None or user is None or not user.get("uuid"):
             return self._render(request, pending, None, lang, error=i18n.t(lang, "session_ended"))
         try:
             # Our own token, independent of the UI's (which the UI may renew or drop).
@@ -238,10 +307,27 @@ class ConsentPages(SitePages):
 
     # --- Helpers ------------------------------------------------------------
 
-    async def _current_token(self, request: Request, pending: dict[str, Any]) -> str | None:
+    async def _current(self, request: Request, pending: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+        """The user and the DSpace token: from the form here, else the login in the DSpace UI."""
         if pending.get("dspace_token"):
-            return pending["dspace_token"]
-        return token_from_ui_cookie(request.cookies.get(UI_TOKEN_COOKIE))
+            return pending["dspace_token"], await self._status(pending["dspace_token"])
+        token = token_from_ui_cookie(request.cookies.get(UI_TOKEN_COOKIE))
+        if token and (user := await self._status(token)):
+            return token, user
+        # Also after a stale dsAuthInfo, left from before a change of the frontend.
+        token = await self._plain_token(request)
+        return (token, await self._status(token)) if token else (None, None)
+
+    async def _plain_token(self, request: Request) -> str | None:
+        url, session = self.settings.plain_session_token_url, request.cookies.get(PLAIN_COOKIE)
+        # The cookie's value goes into a header of our own request: only what plain itself makes.
+        if not url or not session or not PLAIN_SESSION.fullmatch(session):
+            return None
+        try:
+            return await self.dspace.plain_token(url, session)
+        except (DSpaceError, httpx.HTTPError) as exc:
+            logger.warning("Asking dspace-plain who is logged in failed: %r", exc)
+            return None
 
     async def _status(self, token: str) -> dict[str, Any] | None:
         try:
@@ -250,31 +336,74 @@ class ConsentPages(SitePages):
             logger.warning("authn/status failed: %s", exc)
             return None
 
-    async def _current_user(self, request: Request, pending: dict[str, Any]) -> dict[str, Any] | None:
-        token = await self._current_token(request, pending)
-        return await self._status(token) if token else None
-
     def _expired(self, lang: str) -> HTMLResponse:
         return self._page(i18n.t(lang, "expired_title"), i18n.t(lang, "expired"), 400, lang=lang)
+
+    def _key_works_here(self) -> bool:
+        """Security keys belong to the DSpace UI's address: usable only when these pages have the same one."""
+        here, ui = urlparse(self.settings.mcp_public_url), urlparse(self.settings.dspace_public_url)
+        return (here.scheme, here.netloc) == (ui.scheme, ui.netloc)
+
+    def _hidden(self, browser: str, pid: str, lang: str) -> str:
+        return (f'<input type="hidden" name="req" value="{escape(pid)}">'
+                f'<input type="hidden" name="csrf" value="{self._csrf(browser, pid)}">'
+                f'<input type="hidden" name="lang" value="{lang}">')
+
+    def _render_second_step(self, request: Request, pending: dict[str, Any], step: dict[str, Any],
+                            lang: str) -> HTMLResponse:
+        """The form for a code or a security key; step: DSpaceAuthError.two_factor."""
+        t = lambda key, **kw: i18n.t(lang, key, **kw)
+        browser = request.cookies.get(BROWSER_COOKIE) or secrets.token_urlsafe(24)
+        pid = pending["id"]
+        prefix = escape(self.settings.mcp_public_url)
+        problem = step.get("error")
+        err = f'<p class="error" role="alert">{t("second_locked" if problem == "locked" else "second_invalid")}</p>' \
+            if problem else ""
+        public_key = step.get("publicKey") if self._key_works_here() else None
+        key = ""
+        if public_key:
+            key = (
+                f'<p>{t("second_key_intro")}</p><p class="error" id="key-error" role="alert" hidden></p>'
+                f'<p><button type="button" id="key" hidden data-public-key="{escape(json.dumps(public_key))}" '
+                f'data-failed="{escape(t("second_key_failed"))}" data-unsupported="{escape(t("second_key_unsupported"))}">'
+                f'{t("second_key")}</button></p><noscript><p>{t("second_key_noscript")}</p></noscript>'
+                f'<p><b>{t("second_or")}</b></p>'
+            )
+        kind = "app" if "totp" in (step.get("methods") or []) else "recovery"
+        body = (
+            f'<h1>{t("second_h1")}</h1>{err}<div class="box">'
+            f'<form method="post" action="{prefix}/login/second-step" id="second-step">{self._hidden(browser, pid, lang)}'
+            f'<input type="hidden" name="ticket" value="{escape(str(step["ticket"]))}">'
+            f'<input type="hidden" name="assertion" value="">{key}'
+            f'<label for="code">{t(f"second_code_{kind}")}</label>'
+            '<input id="code" name="code" type="text" autocomplete="one-time-code" autocapitalize="characters" '
+            f'spellcheck="false" maxlength="40" required aria-describedby="code-hint"{"" if key else " autofocus"}>'
+            f'<p class="muted" id="code-hint">{t(f"second_code_{kind}_hint")}</p>'
+            f'<p><button>{t("login")}</button></p></form></div>'
+            f'<p><a href="{prefix}/consent?req={escape(pid)}&amp;lang={lang}">{t("second_restart")}</a></p>'
+        )
+        cookies = [(BROWSER_COOKIE, browser, self.settings.secure_cookies, self._path)]
+        return self._page(t("second_h1"), body, status=401 if problem else 200, cookies=cookies, lang=lang,
+                          script=f"{self.settings.mcp_public_url}/two-factor.js" if key else None)
 
     def _render(self, request: Request, pending: dict[str, Any], user: dict[str, Any] | None, lang: str,
                 error: str | None = None, status: int = 200) -> HTMLResponse:
         t = lambda key, **kw: i18n.t(lang, key, **kw)
         browser = request.cookies.get(BROWSER_COOKIE) or secrets.token_urlsafe(24)
         pid = pending["id"]
-        csrf = self._csrf(browser, pid)
         client = self.store.get_client(pending["client_id"]) or {}
         client_name = escape(client.get("client_name") or pending["client_id"])
         redirect = urlparse(pending["params"]["redirect_uri"])
         # Custom-scheme redirects (desktop apps) have no host: show the scheme instead.
         redirect_host = escape(redirect.netloc or f"{redirect.scheme}:")
-        hidden = (f'<input type="hidden" name="req" value="{escape(pid)}">'
-                  f'<input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="lang" value="{lang}">')
+        hidden = self._hidden(browser, pid, lang)
         prefix = escape(self.settings.mcp_public_url)
         err = f'<p class="error">{escape(error)}</p>' if error else ""
         here = f"{self.settings.mcp_public_url}/consent?req={pid}"
         switch = switch_link(here, lang)
         if user:
+            # dspace-plain-frontend logs out with its menu's button, not at an address
+            logout = "/" if self.settings.plain_session_token_url and PLAIN_COOKIE in request.cookies else "/logout"
             if requested_write(pending["params"].get("scopes")):
                 access = (
                     f"<p>{t('consent_scope')}</p>"
@@ -293,7 +422,7 @@ class ConsentPages(SitePages):
                 f"{access}<p class=\"muted\">{t('consent_revoke')}</p>"
                 f'<button name="action" value="allow">{t("allow")}</button> '
                 f'<button class="secondary" name="action" value="deny">{t("deny")}</button></form></div>'
-                f'<p class="muted">{t("not_you", logout=escape(self.settings.dspace_public_url) + "/logout")}</p>'
+                f'<p class="muted">{t("not_you", logout=escape(self.settings.dspace_public_url) + logout)}</p>'
             )
         else:
             ui = escape(self.settings.dspace_public_url)

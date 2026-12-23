@@ -20,6 +20,10 @@ XSRF_COOKIE = "DSPACE-XSRF-COOKIE"
 # Cookie in which the Angular UI keeps the logged-in user's token
 # (dspace-angular src/app/core/auth/models/auth-token-info.model.ts, TOKENITEM).
 UI_TOKEN_COOKIE = "dsAuthInfo"
+# Session cookie of dspace-plain-frontend; the token stays on its server (DSpaceClient.plain_token).
+PLAIN_COOKIE = "plain_session"
+# dspace-iplweb's two-factor login: what a refused login still needs (base64url JSON).
+TWO_FACTOR_HEADER = "X-DSpace-Two-Factor"
 
 
 class DSpaceError(Exception):
@@ -31,7 +35,15 @@ class DSpaceError(Exception):
 
 
 class DSpaceAuthError(DSpaceError):
-    """The token (or the credentials) were not accepted by DSpace."""
+    """The token (or the credentials) were not accepted by DSpace.
+
+    two_factor: set when the password was right but the account has the two-factor
+    login: {"ticket", "methods": ["totp", "key", "recovery"], "publicKey"?, "error"?}.
+    """
+
+    def __init__(self, message: str, status: int | None = None, two_factor: dict[str, Any] | None = None):
+        super().__init__(message, status)
+        self.two_factor = two_factor
 
 
 class DSpaceNotFound(DSpaceError):
@@ -49,6 +61,18 @@ def jwt_claims(token: str) -> dict[str, Any]:
         return json.loads(base64.urlsafe_b64decode(payload))
     except (IndexError, ValueError, binascii.Error) as exc:
         raise DSpaceAuthError("not a JWT") from exc
+
+
+def parse_two_factor(header: str | None) -> dict[str, Any] | None:
+    """The X-DSpace-Two-Factor header of a refused login, or None."""
+    if not header:
+        return None
+    try:
+        data = json.loads(base64.urlsafe_b64decode(header + "=" * (-len(header) % 4)))
+    except (ValueError, binascii.Error):
+        logger.warning("Unreadable %s header", TWO_FACTOR_HEADER)
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def token_from_ui_cookie(value: str | None) -> str | None:
@@ -114,7 +138,8 @@ class DSpaceClient:
             headers["Authorization"] = f"Bearer {token}"
         resp = await self.http.post(self._url("api/authn/login"), headers=headers, data=data)
         if resp.status_code in (401, 403):
-            raise DSpaceAuthError("DSpace refused the login", resp.status_code)
+            raise DSpaceAuthError("DSpace refused the login", resp.status_code,
+                                  parse_two_factor(resp.headers.get(TWO_FACTOR_HEADER)))
         if resp.status_code != 200:
             raise DSpaceError(f"DSpace login failed: HTTP {resp.status_code}", resp.status_code)
         auth = resp.headers.get("Authorization", "")
@@ -125,6 +150,26 @@ class DSpaceClient:
     async def login(self, email: str, password: str) -> str:
         """Password login; returns a new JWT."""
         return await self._post_login(data={"user": email, "password": password})
+
+    async def login_second_step(self, ticket: str, code: str = "", assertion: str = "") -> str:
+        """Second step of a two-factor login: a code, or a security key's answer (JSON)."""
+        answer = {"twoFactorAssertion": assertion} if assertion else {"twoFactorCode": code}
+        return await self._post_login(data={"twoFactorTicket": ticket, **answer})
+
+    async def plain_token(self, url: str, session: str) -> str | None:
+        """Token of a user logged in to dspace-plain-frontend, asked from its server.
+
+        url: its /_iplweb/session-info/token inside the network; only the session cookie is sent.
+        """
+        resp = await self.http.get(url, headers={"Cookie": f"{PLAIN_COOKIE}={session}", "X-Session-Token": "1"})
+        if resp.status_code != 200:
+            raise DSpaceError(f"dspace-plain session: HTTP {resp.status_code}", resp.status_code)
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise DSpaceError("dspace-plain session: not JSON") from exc
+        token = data.get("token") if isinstance(data, dict) and data.get("authenticated") is True else None
+        return token if isinstance(token, str) and token.count(".") == 2 else None
 
     async def renew(self, token: str) -> str:
         """Exchange a valid token for a new one with a fresh expiry (the old one stays valid)."""
